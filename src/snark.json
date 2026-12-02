@@ -1806,6 +1806,13 @@
     }
   },
   "shared": {
+    "quirk": {
+      "notice": {
+        "en": "This question type does not have per-slot support, you are using quirk mode. Points are split evenly across your group.",
+        "snark1": "This question type does not have per-slot support, you are using quirk mode. Points get carved up across your group.",
+        "snark2": "This one doesn't do per-slot play — you're in quirk mode. Everyone splits the points."
+      }
+    },
     "analytics": {
       "badgeRoadkill": {
         "en": "Roadkill",

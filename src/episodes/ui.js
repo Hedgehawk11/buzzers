@@ -556,8 +556,8 @@ function renderCloudPanel(cloud, esc) {
 
 function coopProblemText(problem) {
   switch (problem.code) {
-    case "blocked":
-      return `${kindLabel(problem.kind)} is off limits in coopertition mode.`;
+    case "quirk":
+      return `${kindLabel(problem.kind)} runs in quirk mode (one unit per device, points split evenly across the group).`;
     case "options":
       return `${kindLabel(problem.kind)} needs at least ${EPISODE_COOP_MIN_OPTIONS} options in coopertition mode (this one has ${problem.optionCount}).`;
     default:
@@ -571,15 +571,23 @@ function coopProblemText(problem) {
 function renderCoopPanel(ep, esc) {
   const report = episodeCoopReport(ep);
   const total = Array.isArray(ep.items) ? ep.items.length : 0;
-  const count = report.problems.length;
+  const problems = report.problems;
+  const quirks = report.quirks || [];
+  const count = problems.length;
+  const quirkCount = quirks.length;
   const state = !total ? "empty" : count ? "warn" : "ok";
-  const status = state === "ok" ? "Works in coop" : state === "warn" ? "Won't work in coop" : "Coop check";
+  const status = state === "ok"
+    ? (quirkCount ? "Works in coop (quirk)" : "Works in coop")
+    : state === "warn" ? "Won't work in coop" : "Coop check";
   const summary = state === "ok"
-    ? "Every question in this episode can run in coopertition mode."
+    ? (quirkCount
+      ? `Every question can run in coop. ${quirkCount} use quirk mode (one unit per device, points split evenly).`
+      : "Every question in this episode can run natively in coopertition mode.")
     : state === "warn"
-      ? `${count} of ${total} question${total === 1 ? "" : "s"} won't work as written in coopertition mode.`
+      ? `${count} of ${total} question${total === 1 ? "" : "s"} won't work as written in coopertition mode.${quirkCount ? ` ${quirkCount} more run in quirk mode.` : ""}`
       : "Add questions to check whether the episode works in coopertition mode.";
-  const problems = report.problems.map((p) => `<li><strong>Q${p.index + 1}</strong> — ${esc(coopProblemText(p))}</li>`).join("");
+  const problemsHtml = problems.map((p) => `<li><strong>Q${p.index + 1}</strong> — ${esc(coopProblemText(p))}</li>`).join("");
+  const quirksHtml = quirks.map((p) => `<li><strong>Q${p.index + 1}</strong> — ${esc(coopProblemText(p))}</li>`).join("");
   return `
     <section class="card ep-sub ep-coop" data-ep-coop>
       <div class="ep-coop-head">
@@ -589,23 +597,28 @@ function renderCoopPanel(ep, esc) {
         </div>
         <div class="ep-toolbar ep-coop-actions">
           ${count ? `<button type="button" data-ep-coop-problems aria-expanded="false" aria-controls="ep-coop-problems">Show problems</button>` : ""}
+          ${quirkCount ? `<button type="button" data-ep-coop-quirks aria-expanded="false" aria-controls="ep-coop-quirks">Show quirk mode</button>` : ""}
           <button type="button" data-ep-coop-learn aria-expanded="false" aria-controls="ep-coop-learn">Learn more</button>
         </div>
       </div>
       ${count ? `<div class="ep-coop-panel" id="ep-coop-problems" hidden>
         <h3>Coop problems</h3>
-        <ul>${problems}</ul>
+        <ul>${problemsHtml}</ul>
+      </div>` : ""}
+      ${quirkCount ? `<div class="ep-coop-panel" id="ep-coop-quirks" hidden>
+        <h3>Quirk mode questions</h3>
+        <p class="muted">These run with one unit per device. Earned points are split evenly across the device's sub-players.</p>
+        <ul>${quirksHtml}</ul>
       </div>` : ""}
       <div class="ep-coop-panel" id="ep-coop-learn" hidden>
         <h3>How coopertition mode works</h3>
         <p>Up to 3 players share one device using the Q/B/P keys. Each player keeps their own score, and the host can show combined group totals.</p>
         <ul>
           <li>Multiple choice questions need at least ${EPISODE_COOP_MIN_OPTIONS} options; coop widens smaller ones automatically.</li>
-          <li>Fibbage, Dis or Dat, Quixort, and 4-Way are off limits while coop is on.</li>
+          <li>Buttons, Text answer, Bingo, Wen Dit Happn, and Roadkill keep their native per-slot coop play.</li>
+          <li>Fibbage, Dis or Dat, Quixort, and 4-Way run in quirk mode: one unit per device, points split evenly across the group.</li>
           <li>JACK scoring, screws, re-buzz, and shared-team scoring are disabled.</li>
-          <li>Buttons, Text answer, Bingo, Wen Dit Happn, and Roadkill all work in coop.</li>
         </ul>
-        <p class="muted">To run a blocked question, turn coopertition off from buzzer mode first.</p>
       </div>
     </section>`;
 }
