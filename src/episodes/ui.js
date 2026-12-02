@@ -28,7 +28,10 @@ import {
   EPISODE_WEN_MAX_ROUNDS,
   EPISODE_FOURWAY_MAX_ROUNDS,
   EPISODE_FOURWAY_DEFAULT_ROUNDS,
+  EPISODE_FOURWAY_DEFAULT_CORRECT,
+  EPISODE_FOURWAY_DEFAULT_PENALTY,
   EPISODE_FOURWAY_FIXED_OPTIONS,
+  EPISODE_FOURWAY_MAX_POINTS,
   EPISODE_FOURWAY_TOTAL_OPTIONS,
   EPISODE_FOURWAY_OPTION_MAX,
   episodeCoopReport,
@@ -96,7 +99,9 @@ function itemSummary(item) {
     case "fourway": {
       const fixed = Array.isArray(item.fixedOptions) ? item.fixedOptions.filter(Boolean).length : 0;
       const rounds = Array.isArray(item.rounds) ? item.rounds.filter(r => r?.category?.trim()).length : 0;
-      return `${fixed}/3 fixed options • ${rounds} round${rounds === 1 ? "" : "s"}`;
+      const correct = Number(item.correctPoints ?? EPISODE_FOURWAY_DEFAULT_CORRECT);
+      const penalty = Number(item.penaltyPoints ?? EPISODE_FOURWAY_DEFAULT_PENALTY);
+      return `${fixed}/3 fixed options • ${rounds} round${rounds === 1 ? "" : "s"} • +${correct} / −${penalty}`;
     }
     default:
       return "";
@@ -279,6 +284,8 @@ function renderFourwayFields(item, esc) {
   const rounds = Array.isArray(item.rounds) && item.rounds.length
     ? item.rounds
     : Array.from({ length: EPISODE_FOURWAY_DEFAULT_ROUNDS }, () => ({ category: "", rotatingOption: "", correct: [] }));
+  const correct = Number(item.correctPoints ?? EPISODE_FOURWAY_DEFAULT_CORRECT);
+  const penalty = Number(item.penaltyPoints ?? EPISODE_FOURWAY_DEFAULT_PENALTY);
   const fixedLabel = (k) => String(fixedOptions[k] ?? "").trim() || `Fixed ${k + 1}`;
   const fixedInputs = Array.from({ length: EPISODE_FOURWAY_FIXED_OPTIONS }, (_, k) => `
     <label>${esc(fixedLabel(k))} <span class="muted">shown every round</span>
@@ -305,7 +312,7 @@ function renderFourwayFields(item, esc) {
     </div>`;
   }).join("");
   return `
-    <p class="muted">Each round asks which of four options fit a category: the ${EPISODE_FOURWAY_FIXED_OPTIONS} fixed below plus one rotating option. Check every correct pick — +500 each, −500 for wrong or missed picks.</p>
+    <p class="muted">Each round asks which of four options fit a category: the ${EPISODE_FOURWAY_FIXED_OPTIONS} fixed below plus one rotating option. Every option scores +${correct} when it's on the right side (correct picks selected, wrong picks left blank) and −${penalty} when it isn't.</p>
     <fieldset class="ep-fieldset"><legend>Fixed options <span class="muted">(${EPISODE_FOURWAY_FIXED_OPTIONS}, shown every round)</span></legend>
       <div class="ep-fw-fixed-grid">${fixedInputs}</div>
     </fieldset>
@@ -314,7 +321,15 @@ function renderFourwayFields(item, esc) {
       <div class="ep-toolbar">
         <button type="button" data-ep-round-add ${rounds.length >= EPISODE_FOURWAY_MAX_ROUNDS ? "disabled" : ""}>Add round</button>
       </div>
-    </fieldset>`;
+    </fieldset>
+    <div class="ep-grid2">
+      <label>Correct pick points
+        <input id="ep-fw-correct" type="number" min="1" max="${EPISODE_FOURWAY_MAX_POINTS}" step="100" value="${correct}" />
+      </label>
+      <label>Wrong pick penalty <span class="muted">(0 = no penalty)</span>
+        <input id="ep-fw-penalty" type="number" min="0" max="${EPISODE_FOURWAY_MAX_POINTS}" step="100" value="${penalty}" />
+      </label>
+    </div>`;
 }
 
 function renderQuixortFields(item, esc) {
@@ -850,6 +865,14 @@ export function harvestCreatorFields(root) {
       });
     }
     if (fwRounds.length) patch.rounds = fwRounds;
+    if (q("#ep-fw-correct")) {
+      const v = numOrRaw("#ep-fw-correct");
+      if (v !== null) patch.correctPoints = v;
+    }
+    if (q("#ep-fw-penalty")) {
+      const v = numOrRaw("#ep-fw-penalty");
+      if (v !== null) patch.penaltyPoints = v;
+    }
     const qxItems = [];
     let hasQx = false;
     for (let k = 0; k < 9; k++) {

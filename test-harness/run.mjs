@@ -2206,6 +2206,9 @@ const epui = await import("../src/episodes/ui.js");
     check("4-Way creator labels options", fwHtml.includes(">Is a mammal<") && fwHtml.includes(">Lays eggs<"), "option labels missing from check chips");
     check("4-Way creator fixed label uses value", fwHtml.includes(">Is a mammal <span class=\"muted\">") && !fwHtml.includes(">Fixed 1 <span class=\"muted\">"), "fixed option label not showing real value");
     check("4-Way creator keeps checks", fwHtml.includes('id="ep-fw-correct-0-0" value="0" checked') && fwHtml.includes('id="ep-fw-correct-0-3" value="3" checked'), "correct picks not rendered");
+    check("4-Way creator scoring inputs", fwHtml.includes('id="ep-fw-correct"') && fwHtml.includes('id="ep-fw-penalty"'), "scoring inputs missing");
+    const fwScoredHtml = epui.renderCreatorScreen({ ep: { ...ep, items: [{ ...fwItem, correctPoints: 250, penaltyPoints: 75 }] }, selectedId: fwItem.id, errors: [], importErrors: [], cloudEnabled: false, esc: (s) => String(s) });
+    check("4-Way creator shows authored scoring", fwScoredHtml.includes('id="ep-fw-correct" type="number" min="1" max="10000" step="100" value="250"') && fwScoredHtml.includes('id="ep-fw-penalty" type="number" min="0" max="10000" step="100" value="75"'), "authored scoring missing");
   }
   check("creator cloud disabled", html.includes('data-ep-cloud-save disabled'), "cloud save not disabled");
   check("creator coop marker warns", html.includes("Won't work in coop"), "coop warning missing");
@@ -2275,6 +2278,14 @@ const epui = await import("../src/episodes/ui.js");
     check("disordat edits seven things", [0, 1, 2, 3, 4, 5, 6].every((k) => dodHtml.includes(`id="ep-dod-q-${k}"`) && dodHtml.includes(`id="ep-dod-${k}"`)), "thing rows missing");
     check("disordat shows thing text", dodHtml.includes("Alpha"), "thing text missing");
   }
+  queryMap["#ep-prompt"] = { value: "P" };
+  queryMap["#ep-fw-correct"] = { value: "250" };
+  queryMap["#ep-fw-penalty"] = { value: "75" };
+  const fwHarvested = epui.harvestCreatorFields(null);
+  check("4-Way harvests scoring", fwHarvested.item?.correctPoints === 250 && fwHarvested.item?.penaltyPoints === 75, JSON.stringify(fwHarvested.item));
+  delete queryMap["#ep-prompt"];
+  delete queryMap["#ep-fw-correct"];
+  delete queryMap["#ep-fw-penalty"];
   const harvested = epui.harvestCreatorFields(null);
   check("harvest null-safe", harvested.item === null && harvested.meta.title === undefined, JSON.stringify(harvested));
 }
@@ -2959,6 +2970,13 @@ await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["choiceLay
     check("4-Way add round works", _mount.innerHTML.includes("(8/12)"), "round not added");
     await firePrejoin("[data-ep-round-del]", { epRoundDel: "7" });
     check("4-Way remove round works", _mount.innerHTML.includes("(7/12)"), "round not removed");
+    // Plain text fields persist on click-out, before any structural action.
+    queryMap["#ep-title"] = { value: "Blur Title" };
+    const titleInput = { value: "Blur Title", tagName: "INPUT", closest: (s) => (String(s).startsWith(".ep-layout input") ? titleInput : null) };
+    for (const fn of mount._listeners.focusout || []) await fn({ target: titleInput, relatedTarget: null });
+    await sleep(600);
+    check("creator persists text on blur", _mount.innerHTML.includes('value="Blur Title"'), "typed title not saved on click-out");
+    delete queryMap["#ep-title"];
     await firePrejoin("[data-ep-close-edit]");
     check("creator close works headless", !_mount.innerHTML.includes('id="ep-prompt"'), "edit form stuck open");
     delete queryMap["#ep-add-kind"];
@@ -3549,11 +3567,57 @@ pk._store.self = pk._store.participants.host1;
   check("fourway starts timed", S().fourway?.active === true && S().fourway?.mode === "timed" && S().fourway?.phase === "playing", JSON.stringify(S().fourway?.mode));
   check("fourway timer set", S().fourway?.timeEndsAt !== null && S().fourway?.timeEndsAt > Date.now(), S().fourway?.timeEndsAt);
 
+  // Timed mode is self-paced: each track answers rounds in order.
+  const dev1p = pk._store.participants.dev1;
+  const dev1Key = dev1p.id;
+  S().fourway = {
+    ...S().fourway,
+    responses: { ...S().fourway.responses, [dev1Key]: {} },
+    pointsEarned: { ...S().fourway.pointsEarned, [dev1Key]: 0 },
+  };
+  const orderMiss = await pk._store.rpc["fourway-answer"]({ round: 1, selected: [1] }, dev1p);
+  check("fourway timed rejects out-of-order round", orderMiss?.ok === false, JSON.stringify(orderMiss));
+  const timedR0 = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [0] }, dev1p);
+  check("fourway timed accepts first round", timedR0?.ok === true && timedR0?.roundPoints === 2000, JSON.stringify(timedR0));
+  check("fourway timed progress advances", T.getFourwayTrackRound(T.getFourway(), dev1Key) === 1, String(T.getFourwayTrackRound(T.getFourway(), dev1Key)));
+  check("fourway timed score accumulates", S().fourway.pointsEarned[dev1Key] === 2000, String(S().fourway.pointsEarned[dev1Key]));
+  {
+    const round = { correct: [0] };
+    check("fourway scores every box", T.fourwayRoundPoints(round, [0]) === 2000, String(T.fourwayRoundPoints(round, [0])));
+    check("fourway scores blank wrongs", T.fourwayRoundPoints(round, [1]) === 0, String(T.fourwayRoundPoints(round, [1])));
+    check("fourway uses authored points", T.fourwayRoundPoints(round, [0], 250, 50) === 1000 && T.fourwayRoundPoints(round, [1], 250, 50) === 400, `${T.fourwayRoundPoints(round, [0], 250, 50)}/${T.fourwayRoundPoints(round, [1], 250, 50)}`);
+    check("fourway missed round uses penalty only", T.fourwayMissedRoundPoints({ correct: [0, 2] }, 100) === -200, String(T.fourwayMissedRoundPoints({ correct: [0, 2] }, 100)));
+  }
+  const timedDup = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [0] }, dev1p);
+  check("fourway timed rejects duplicate round", timedDup?.ok === false, JSON.stringify(timedDup));
+
   // Test host-paced mode
   pk._store.self = pk._store.participants.host1;
   S().fourway = { ...fwSetup };
   T.startFourway("hostPaced");
   check("fourway starts host-paced", S().fourway?.active === true && S().fourway?.mode === "hostPaced", S().fourway?.mode);
+
+  // Host-paced reveal gate: live rounds are answerable, revealed rounds are locked,
+  // and the audience only sees correct options after the reveal.
+  const dev1hp = pk._store.participants.dev1;
+  const dev2hp = pk._store.participants.dev2;
+  const hpKey1 = dev1hp.id;
+  const hpKey2 = dev2hp.id;
+  S().fourway = {
+    ...S().fourway,
+    responses: { ...S().fourway.responses, [hpKey1]: {}, [hpKey2]: {} },
+  };
+  const hpAns = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [0] }, dev1hp);
+  check("fourway host-paced accepts live round", hpAns?.ok === true, JSON.stringify(hpAns));
+  let hpAudHtml = T.renderFourwayAudienceDisplay(S().settings, Object.values(pk._store.participants));
+  check("fourway audience hides answers before reveal", !hpAudHtml.includes("fourway-option-audience correct"), "revealed early");
+  pk._store.self = pk._store.participants.host1;
+  T.revealFourwayRound();
+  check("fourway host reveal sets flag", S().fourway?.roundRevealed === true, String(S().fourway?.roundRevealed));
+  hpAudHtml = T.renderFourwayAudienceDisplay(S().settings, Object.values(pk._store.participants));
+  check("fourway audience reveals correct after reveal", hpAudHtml.includes("fourway-option-audience correct"), "not revealed");
+  const hpLate = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [1] }, dev2hp);
+  check("fourway host-paced rejects answer after reveal", hpLate?.ok === false, JSON.stringify(hpLate));
 
   // Test host-paced next round
   pk._store.self = pk._store.participants.host1;
@@ -3576,6 +3640,23 @@ pk._store.self = pk._store.participants.host1;
   T.resetFourway();
   check("fourway reset", S().fourway?.active === false && S().fourway?.phase === "playing", `${S().fourway?.active}/${S().fourway?.phase}`);
 
+  // Finalize recomputes from responses: an unanswered timed round only loses
+  // the penalty for its correct options, while answered rounds earn per box.
+  pk._store.self = pk._store.participants.host1;
+  S().fourway = {
+    ...fwSetup,
+    active: true,
+    phase: "playing",
+    mode: "timed",
+    currentRound: 0,
+    trackKeys: [dev1Key],
+    responses: { [dev1Key]: { 0: [0] } },
+    pointsEarned: { [dev1Key]: 2000 },
+    timeEndsAt: null,
+  };
+  T.finalizeFourway();
+  check("fourway finalize recomputes unanswered rounds", S().fourway.pointsEarned[dev1Key] === 1000, JSON.stringify(S().fourway.pointsEarned[dev1Key]));
+
   // Test exit - exitFourway calls finalizeFourway (sets phase=results) then changes inputMode
   pk._store.self = pk._store.participants.host1;
   S().fourway = { ...fwSetup, active: true };
@@ -3590,6 +3671,9 @@ pk._store.self = pk._store.participants.host1;
   S().fourway = { ...fwSetup, active: false };
   T.renderNow();
   check("fourway host panel renders (setup)", _mount.innerHTML.includes("fourway-host-panel"), "host panel missing");
+  check("fourway host layout hides player view", !_mount.innerHTML.includes("fourway-player-card") && !_mount.innerHTML.includes("ep-prompt-banner"), "host saw player layout");
+  check("fourway host setup shows timed selector", _mount.innerHTML.includes("data-fourway-timed-seconds"), "timed selector missing");
+  check("fourway host setup shows real fixed options", _mount.innerHTML.includes("Is a mammal"), "fixed option text missing");
 
   // Player panel - needs active game state
   pk._store.self = pk._store.participants.dev1;
@@ -3603,9 +3687,13 @@ pk._store.self = pk._store.participants.host1;
     pointsEarned: {},
     timeEndsAt: Date.now() + 30000,
   };
+  T.setFourwayLocalSelection(dev1Key, 0, [0]);
   T.renderNow();
   const playerHtml = T.renderFourwayPlayerPanel(S().settings, pk._store.participants.dev1);
   check("fourway player panel renders", playerHtml.includes("fourway-player-card") && playerHtml.includes("data-fourway-answer"), "player panel missing");
+  check("fourway player uses option buttons", playerHtml.includes("fourway-option-toggle") && !playerHtml.includes("fourway-option-checkbox"), "option markup stale");
+  check("fourway player keeps local selection", playerHtml.includes("is-chosen"), "selection lost");
+  check("fourway player patches shared timer", playerHtml.includes("data-fourway-time-left"), "timer marker missing");
 
   // Audience display - needs active game state with tracks
   pk._store.self = pk._store.participants.host1;
@@ -3622,6 +3710,29 @@ pk._store.self = pk._store.participants.host1;
   T.renderNow();
   const audHtml = T.renderFourwayAudienceDisplay(S().settings, Object.values(pk._store.participants));
   check("fourway audience display renders", audHtml.includes("fourway-active") && audHtml.includes("audience-standings"), "audience panel missing");
+
+  // Host-paced live host panel exposes the reveal step and withholds correct answers.
+  pk._store.self = pk._store.participants.host1;
+  S().fourway = {
+    ...fwSetup,
+    active: true,
+    phase: "playing",
+    mode: "hostPaced",
+    currentRound: 0,
+    responses: { [dev1Key]: {} },
+    pointsEarned: { [dev1Key]: 0 },
+    timeEndsAt: null,
+    roundRevealed: false,
+  };
+  const hostLiveHtml = T.renderFourwayHostPanel(S().settings, Object.values(pk._store.participants));
+  check("fourway host live shows reveal button", hostLiveHtml.includes("data-fourway-reveal") && !hostLiveHtml.includes("fourway-option-live is-correct"), "reveal UI stale");
+  T.renderNow();
+  check("fourway host live layout hides player view", _mount.innerHTML.includes("fourway-host-panel") && !_mount.innerHTML.includes("fourway-player-card") && !_mount.innerHTML.includes("ep-prompt-banner"), "host saw player layout");
+
+  // Results player view summarizes each round.
+  S().fourway = { ...S().fourway, phase: "results", roundRevealed: true, pointsEarned: { [dev1Key]: -500 } };
+  const playerResultsHtml = T.renderFourwayPlayerPanel(S().settings, pk._store.participants.dev1);
+  check("fourway player results render", playerResultsHtml.includes("fourway-result-list") && playerResultsHtml.includes("fourway-result-round"), "results missing");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

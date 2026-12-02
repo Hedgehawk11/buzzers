@@ -229,6 +229,9 @@ let normalBuzzerKeydownBound = false;
 let bingoSpaceKeydownBound = false;
 let quixortKeydownBound = false;
 let roadkillKeydownBound = false;
+// 4-Way multi-select is client-local until Submit (shared responses only hold
+// committed answers). Keyed by track+round so advancing rounds starts clean.
+let fourwayLocalSelection = { trackKey: "", round: -1, selected: [] };
 // Quixort trash two-tap confirm is client-local UI state (never shared —
 // one screen arming trash must not arm every screen). Keyed by
 // `${trackKey}:${deckPos}` so a new block auto-disarms a stale arm.
@@ -1802,16 +1805,24 @@ function getRoadkill() {
 // =============================================================================
 const FOURWAY_CORRECT_POINTS = 500;
 const FOURWAY_INCORRECT_PENALTY = 500;
+const FOURWAY_MAX_POINTS = 10000;
+// One shared countdown for the whole timed game (0 = no timer).
+const FOURWAY_TIMED_OPTIONS = [30, 60, 90, 120, 180, 240, 0];
 
 function freshFourwayState() {
   return {
     active: false,
     phase: "playing", // playing | results
+    mode: null, // timed | hostPaced
     fixedOptions: [],
     rounds: [],
     currentRound: 0,
+    roundRevealed: false,
+    trackKeys: [],
     responses: {},
     pointsEarned: {},
+    correctPoints: FOURWAY_CORRECT_POINTS,
+    penaltyPoints: FOURWAY_INCORRECT_PENALTY,
     timeEndsAt: null,
     timedSeconds: 30,
   };
@@ -1819,6 +1830,89 @@ function freshFourwayState() {
 
 function getFourway() {
   return getSafeState("fourway", freshFourwayState());
+}
+
+function normalizeFourwayTimedSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return 30;
+  return Math.min(Math.trunc(n), 600);
+}
+
+function normalizeFourwayPoints(value, fallback, min) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(FOURWAY_MAX_POINTS, Math.max(min, Math.trunc(n)));
+}
+
+// Per-box scoring for one round: every one of the four options is judged as
+// keep/drop against the correct set. Correct picks selected and wrong picks
+// left unselected both score +correctPoints; the opposite scores −penalty.
+function fourwayRoundPoints(roundData, selected, correctPoints, penaltyPoints) {
+  const plus = normalizeFourwayPoints(correctPoints, FOURWAY_CORRECT_POINTS, 1);
+  const minus = normalizeFourwayPoints(penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0);
+  const correctSet = new Set(Array.isArray(roundData?.correct) ? roundData.correct : []);
+  const selectedSet = new Set(Array.isArray(selected) ? selected : []);
+  let pts = 0;
+  for (let i = 0; i < 4; i++) {
+    const isCorrect = correctSet.has(i);
+    const isSelected = selectedSet.has(i);
+    if (isCorrect === isSelected) pts += plus;
+    else pts -= minus;
+  }
+  return pts;
+}
+
+// A round with no submission makes no calls, so it only loses the penalty for
+// each correct option that went unpicked (never a reward for blank wrongs).
+function fourwayMissedRoundPoints(roundData, penaltyPoints) {
+  const minus = normalizeFourwayPoints(penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0);
+  const correctCount = new Set(Array.isArray(roundData?.correct) ? roundData.correct : []).size;
+  return -minus * correctCount;
+}
+
+// Timed mode is self-paced: each track plays rounds in order. Returns the
+// first round the track has not answered yet, or rounds.length when done.
+function getFourwayTrackRound(fw, trackKey) {
+  const resps = fw.responses?.[trackKey] || {};
+  for (let i = 0; i < (fw.rounds?.length || 0); i++) {
+    if (resps[i] === undefined) return i;
+  }
+  return fw.rounds?.length || 0;
+}
+
+function getFourwayTimeLeftCs(fw) {
+  if (!fw?.timeEndsAt) return null;
+  return Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 10));
+}
+
+function getFourwayLocalSelection(trackKey, round) {
+  if (fourwayLocalSelection.trackKey === trackKey && fourwayLocalSelection.round === round) {
+    return fourwayLocalSelection.selected;
+  }
+  return [];
+}
+
+function setFourwayLocalSelection(trackKey, round, selected) {
+  fourwayLocalSelection = {
+    trackKey,
+    round,
+    selected: [...new Set(selected)].sort((a, b) => a - b),
+  };
+}
+
+function clearFourwayLocalSelection() {
+  fourwayLocalSelection = { trackKey: "", round: -1, selected: [] };
+}
+
+function fourwayTrackLabel(track, participants, settings, assignments) {
+  const parsed = parseCoopScoreKey(track);
+  if (parsed) return escapeHtml(getCoopKeyDisplayName(track, participants));
+  if (TEAM_COLORS.includes(track)) {
+    const rep = participants.find((p) => getTeamTrackKey(p.id, settings, assignments) === track) || null;
+    return `Team ${track}` + (rep ? ` <small>(${escapeHtml(getPlayerName(rep))})</small>` : "");
+  }
+  const p = participants.find((pp) => pp.id === track) || null;
+  return escapeHtml(p ? getPlayerName(p) : track);
 }
 
 function normalizeRoadkillPoints(value, fallback) {
@@ -2243,6 +2337,15 @@ function updateTimerDisplays() {
     const ddUrgent = ddCs !== null && ddCs !== undefined && Number.isFinite(ddCs) && ddCs <= 500 && ddCs > 0;
     patchTimer("[data-disordat-time-left]", ddText, ddUrgent);
   }
+  if (isFourwayMode()) {
+    const fw = getFourway();
+    if (fw.active && fw.phase === "playing" && fw.mode === "timed") {
+      const fwCs = getFourwayTimeLeftCs(fw);
+      const fwText = fwCs === null ? getSnark("player.fourway.noTimerLabel", "No timer") : `${formatSeconds(fwCs)}s`;
+      const fwUrgent = fwCs !== null && Number.isFinite(fwCs) && fwCs <= 500 && fwCs > 0;
+      patchTimer("[data-fourway-time-left]", fwText, fwUrgent);
+    }
+  }
   if (isFibbageMode()) {
     const fb = getFibbage();
     if (fb.phase === "lying") {
@@ -2469,10 +2572,14 @@ showScoresToPlayers: settings.showScoresToPlayers,
         phase: fw.phase,
         mode: fw.mode,
         currentRound: fw.currentRound,
+        roundRevealed: fw.roundRevealed,
+        trackKeys: fw.trackKeys,
         fixedOptions: fw.fixedOptions,
         rounds: fw.rounds,
         responses: fw.responses,
         pointsEarned: fw.pointsEarned,
+        correctPoints: fw.correctPoints,
+        penaltyPoints: fw.penaltyPoints,
         timeEndsAt: fw.timeEndsAt,
       };
     })(),
@@ -5234,8 +5341,7 @@ function startFourway(mode, playerId) {
   const fw = getFourway();
   if (!fw.fixedOptions.length || !fw.rounds.length) return;
   const isTimed = mode === "timed";
-  const rawTimed = fw.timedSeconds ?? getSettings().timeOpen ?? 30;
-  const timedSeconds = Number(rawTimed);
+  const timedSeconds = normalizeFourwayTimedSeconds(fw.timedSeconds);
   const timedMs = isTimed && timedSeconds > 0 ? now() + timedSeconds * 1000 : null;
   const tracks = getFourwayTracks();
   const initialResponses = {};
@@ -5244,16 +5350,29 @@ function startFourway(mode, playerId) {
     initialResponses[t] = {};
     initialPoints[t] = 0;
   });
+  clearFourwayLocalSelection();
   setState("fourway", {
     ...fw,
     active: true,
     phase: "playing",
     mode,
     currentRound: 0,
+    roundRevealed: false,
+    trackKeys: tracks,
     responses: initialResponses,
     pointsEarned: initialPoints,
     timeEndsAt: timedMs,
+    timedSeconds,
   }, true);
+  render();
+}
+
+function setFourwayTimedSeconds(value) {
+  if (!isHost()) return;
+  const fw = getFourway();
+  if (fw.active) return;
+  const timedSeconds = normalizeFourwayTimedSeconds(value);
+  setState("fourway", { ...fw, timedSeconds }, true);
   render();
 }
 
@@ -5264,12 +5383,17 @@ function handleFourwayAnswer(player, payload) {
   }
   if (isCoopMode()) return { ok: false, reason: getSnark("player.fourway.coopBlocked", "4-Way is off limits in coopertition mode.") };
   const round = Number(payload?.round);
-  const selected = Array.isArray(payload?.selected) ? payload.selected : [];
+  const selected = Array.isArray(payload?.selected)
+    ? [...new Set(payload.selected.map(Number))].sort((a, b) => a - b)
+    : [];
   if (!Number.isInteger(round) || round < 0 || round >= fw.rounds.length) {
     return { ok: false, reason: getSnark("player.fourway.badRound", "Bad round.") };
   }
   if (selected.some(s => !Number.isInteger(s) || s < 0 || s >= 4)) {
     return { ok: false, reason: getSnark("player.fourway.badSelection", "Bad selection.") };
+  }
+  if (!selected.length) {
+    return { ok: false, reason: getSnark("player.fourway.pickAtLeastOne", "Pick at least one option.") };
   }
   const settings = getSettings();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
@@ -5291,8 +5415,19 @@ function handleFourwayAnswer(player, payload) {
   if (settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
     return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
   }
-  if (fw.mode === "hostPaced" && round !== fw.currentRound) {
-    return { ok: false, reason: getSnark("player.fourway.notLiveYet", "That round isn't live yet.") };
+  if (fw.mode === "hostPaced") {
+    if (fw.roundRevealed) {
+      return { ok: false, reason: getSnark("player.fourway.roundRevealed", "This round is already revealed.") };
+    }
+    if (round !== fw.currentRound) {
+      return { ok: false, reason: getSnark("player.fourway.notLiveYet", "That round isn't live yet.") };
+    }
+  } else {
+    // Timed mode is self-paced: each track answers its own rounds in order.
+    const currentTrackRound = getFourwayTrackRound(fw, trackKey);
+    if (round !== currentTrackRound) {
+      return { ok: false, reason: getSnark("player.fourway.answerCurrentFirst", "Answer the current round first.") };
+    }
   }
   if (fw.timeEndsAt && now() >= fw.timeEndsAt) {
     return { ok: false, reason: getSnark("player.outcome.timeUp", "Time's up.") };
@@ -5301,25 +5436,17 @@ function handleFourwayAnswer(player, payload) {
   if (trackResponses[round] !== undefined) {
     return { ok: false, reason: getSnark("player.fourway.alreadyAnswered", "Already answered this round.") };
   }
-  const correctSet = new Set(fw.rounds[round].correct);
-  const selectedSet = new Set(selected);
-  let roundPoints = 0;
-  for (let i = 0; i < 4; i++) {
-    const isCorrect = correctSet.has(i);
-    const isSelected = selectedSet.has(i);
-    if (isCorrect && isSelected) roundPoints += FOURWAY_CORRECT_POINTS;
-    else if (!isCorrect && isSelected) roundPoints -= FOURWAY_INCORRECT_PENALTY;
-    else if (isCorrect && !isSelected) roundPoints -= FOURWAY_INCORRECT_PENALTY;
-  }
+  const roundPoints = fourwayRoundPoints(fw.rounds[round], selected, fw.correctPoints, fw.penaltyPoints);
   const nextResponses = { ...fw.responses };
   nextResponses[trackKey] = { ...trackResponses, [round]: selected };
   const nextPoints = { ...fw.pointsEarned };
-  nextPoints[trackKey] = (nextPoints[trackKey] || 0) + roundPoints;
+  nextPoints[trackKey] = (Number(nextPoints[trackKey]) || 0) + roundPoints;
   setState("fourway", {
     ...fw,
     responses: nextResponses,
     pointsEarned: nextPoints,
   }, true);
+  clearFourwayLocalSelection();
   const controllerId = getControllerId();
   const producerIds = getSafeState("producerIds", []);
   const participants = currentParticipants().filter(p => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
@@ -5328,10 +5455,22 @@ function handleFourwayAnswer(player, payload) {
   if (isTimed && activeTracks.length > 0 && activeTracks.every(track =>
     Object.keys(nextResponses[track] || {}).length >= fw.rounds.length)) {
     finalizeFourway();
-    return { ok: true, message: getSnark("player.fourway.submitted", "Submitted!") };
+    return { ok: true, message: getSnark("player.fourway.submitted", "Submitted!"), roundPoints };
   }
+  const ptsLabel = `${roundPoints >= 0 ? "+" : ""}${roundPoints}`;
+  const message = isTimed
+    ? getSnark("player.fourway.roundScored", `Round submitted: ${ptsLabel} pts`, { points: ptsLabel })
+    : getSnark("player.fourway.submitted", "Submitted!");
   render();
-  return { ok: true, message: getSnark("player.fourway.submitted", "Submitted!") };
+  return { ok: true, message, roundPoints };
+}
+
+function revealFourwayRound() {
+  if (!isHost()) return;
+  const fw = getFourway();
+  if (!fw.active || fw.phase !== "playing" || fw.mode !== "hostPaced" || fw.roundRevealed) return;
+  setState("fourway", { ...fw, roundRevealed: true }, true);
+  render();
 }
 
 function nextFourwayQuestion() {
@@ -5343,7 +5482,7 @@ function nextFourwayQuestion() {
     finalizeFourway();
     return;
   }
-  setState("fourway", { ...fw, currentRound: nextRound }, true);
+  setState("fourway", { ...fw, currentRound: nextRound, roundRevealed: false }, true);
   render();
 }
 
@@ -5356,13 +5495,32 @@ function finalizeFourway() {
   const controllerId = getControllerId();
   const producerIds = getSafeState("producerIds", []);
   const participants = currentParticipants().filter(p => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
-  const tracks = getFourwayTracks(settings, assignments, participants);
+  const liveTracks = getFourwayTracks(settings, assignments, participants);
+  const startTracks = Array.isArray(fw.trackKeys) && fw.trackKeys.length ? fw.trackKeys : [];
+  const startSet = new Set(startTracks);
+  // Score every track that played: frozen-at-start tracks must answer every
+  // round (missing = penalties); late joiners only count the rounds they sent.
+  const tracks = [...new Set([...startTracks, ...liveTracks])];
+  const isTimed = fw.mode === "timed";
+  const lastRound = isTimed ? fw.rounds.length - 1 : Math.min(fw.currentRound, fw.rounds.length - 1);
   const scores = { ...getScores() };
   const log = getLog();
+  const finalPoints = {};
   for (const track of tracks) {
     const trackResponses = fw.responses[track] || {};
-    const points = fw.pointsEarned[track] || 0;
+    const wasPresent = startSet.size === 0 || startSet.has(track);
+    if (!wasPresent && Object.keys(trackResponses).length === 0) continue;
+    let points = 0;
+    for (let r = 0; r <= lastRound; r++) {
+      const sel = trackResponses[r];
+      if (sel === undefined) {
+        if (wasPresent) points += fourwayMissedRoundPoints(fw.rounds[r], fw.penaltyPoints);
+      } else {
+        points += fourwayRoundPoints(fw.rounds[r], sel, fw.correctPoints, fw.penaltyPoints);
+      }
+    }
     if (!Number.isFinite(points)) continue;
+    finalPoints[track] = points;
     const isTeamTrack = TEAM_COLORS.includes(track);
     const parsedTrack = parseCoopScoreKey(track);
     const rep = parsedTrack
@@ -5388,26 +5546,37 @@ function finalizeFourway() {
       timeLeftCs: 0,
       scoringMode: "uniform",
       jackMultiplier: settings.jackMultiplier,
-      uniformPoints: FOURWAY_CORRECT_POINTS,
+      uniformPoints: normalizeFourwayPoints(fw.correctPoints, FOURWAY_CORRECT_POINTS, 1),
       basePoints: 0,
       awardedDelta: points,
       resolved: true,
     });
   }
+  clearFourwayLocalSelection();
   setState("scores", scores, true);
   setState("gameLog", log, true);
-  setState("fourway", { ...fw, phase: "results" }, true);
+  setState("fourway", {
+    ...fw,
+    pointsEarned: finalPoints,
+    phase: "results",
+    roundRevealed: true,
+    timeEndsAt: null,
+  }, true);
   render();
 }
 
 function resetFourway() {
   if (!isHost()) return;
   const fw = getFourway();
+  clearFourwayLocalSelection();
   setState("fourway", {
     ...fw,
     active: false,
     phase: "playing",
+    mode: null,
     currentRound: 0,
+    roundRevealed: false,
+    trackKeys: [],
     responses: {},
     pointsEarned: {},
     timeEndsAt: null,
@@ -5428,9 +5597,7 @@ function handleFourwayTick() {
   if (!fw.active || fw.phase !== "playing" || fw.mode !== "timed") return;
   if (fw.timeEndsAt && now() >= fw.timeEndsAt) {
     finalizeFourway();
-    return;
   }
-  render();
 }
 
 // =============================================================================
@@ -10079,79 +10246,146 @@ function renderFourwayPlayerPanel(settings, mePlayer) {
   const trackKey = getTeamTrackKey(mePlayer.id, settings, assignments);
   const myTeamColor = getPlayerTeamColor(mePlayer.id, assignments);
   const teamPill = isSharedTeam && myTeamColor ? `<span class="team-pill team-${myTeamColor}">${myTeamColor}</span>` : "";
-
-  const roundData = fw.rounds[fw.currentRound];
-  const fixedOptions = fw.fixedOptions;
-  const rotatingOption = roundData?.rotatingOption || "";
-  const options = [...fixedOptions, rotatingOption];
-
+  const isTimed = fw.mode === "timed";
   const myResponses = fw.responses[trackKey] || {};
-  const mySelection = myResponses[fw.currentRound] || [];
-  const answered = Array.isArray(mySelection) && mySelection.length > 0;
-
-  const renderOption = (i, label) => {
-    const chosen = mySelection.includes(i);
-    const isCorrect = roundData?.correct?.includes(i);
-    const resultCls = fw.phase === "results" && answered ? (isCorrect ? " is-correct" : " is-wrong") : "";
-    const chosenCls = chosen ? " is-chosen" : "";
-    const disabled = answered || fw.phase === "results" ? "disabled" : "";
-    return `<input type="checkbox" class="fourway-option-checkbox ${resultCls}${chosenCls}" data-fourway-answer data-option="${i}" ${disabled} ${chosen ? "checked" : ""}>${escapeHtml(label)}`;
-  };
-
-  const timerHtml = fw.mode === "timed" && fw.phase === "playing"
-    ? `<div class="fourway-timer">${getSnark("player.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left>${fw.timeEndsAt ? formatSeconds(Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 1000))) : getSnark("player.fourway.noTimerLabel", "No timer")}</strong></div>`
+  const optionsFor = (roundData) => [...fw.fixedOptions, roundData?.rotatingOption || ""];
+  const timerHtml = isTimed && fw.phase === "playing"
+    ? `<div class="fourway-timer">${getSnark("player.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left>${(() => {
+      const cs = getFourwayTimeLeftCs(fw);
+      return cs === null ? getSnark("player.fourway.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`;
+    })()}</strong></div>`
     : "";
 
-  let body;
+  const renderOptions = (roundIndex, roundData, selected, { reveal = false, disabled = false } = {}) => {
+    const opts = optionsFor(roundData);
+    const correct = new Set(roundData?.correct || []);
+    return opts.map((label, i) => {
+      const chosen = selected.includes(i);
+      const isCorrect = correct.has(i);
+      let cls = "fourway-option-toggle";
+      if (chosen) cls += " is-chosen";
+      if (reveal) {
+        if (isCorrect && chosen) cls += " is-correct";
+        else if (isCorrect) cls += " is-missed";
+        else if (chosen) cls += " is-wrong";
+      }
+      const dis = disabled ? " disabled" : "";
+      return `<button type="button" class="${cls}" data-fourway-answer data-option="${i}" data-round="${roundIndex}"${dis}>${escapeHtml(label)}</button>`;
+    }).join("");
+  };
+
   if (fw.phase === "results") {
-    const trackPoints = fw.pointsEarned[trackKey] || 0;
-    const roundCorrect = roundData?.correct || [];
-    body = `
-      <div class="fourway-results">
-        <h3>${getSnark("player.fourway.resultsTitle", "Results")}</h3>
-        <p class="muted">${getSnark("player.fourway.roundComplete", "Round {current} of {total} complete", { current: fw.currentRound + 1, total: fw.rounds.length })}</p>
-        <div class="fourway-options-result">
-          ${options.map((opt, i) => {
-            const isCorrect = roundCorrect.includes(i);
-            const wasChosen = mySelection.includes(i);
-            const cls = isCorrect ? (wasChosen ? "correct-chosen" : "correct-missed") : (wasChosen ? "wrong-chosen" : "");
-            return `<div class="fourway-result-item ${cls}">${escapeHtml(opt)} ${isCorrect ? "✓" : wasChosen ? "✗" : ""}</div>`;
-          }).join("")}
+    const lastRound = isTimed ? fw.rounds.length - 1 : Math.min(fw.currentRound, fw.rounds.length - 1);
+    const total = Number(fw.pointsEarned[trackKey] || 0);
+    const rows = [];
+    for (let r = 0; r <= lastRound; r++) {
+      const roundData = fw.rounds[r] || {};
+      const sel = myResponses[r];
+      const rp = sel === undefined ? (isTimed ? fourwayMissedRoundPoints(roundData, fw.penaltyPoints) : 0) : fourwayRoundPoints(roundData, sel, fw.correctPoints, fw.penaltyPoints);
+      const opts = optionsFor(roundData);
+      const correct = new Set(roundData?.correct || []);
+      const chips = opts.map((label, i) => {
+        const chosen = (sel || []).includes(i);
+        const isCorrect = correct.has(i);
+        let cls = "fourway-result-chip";
+        if (isCorrect && chosen) cls += " correct-chosen";
+        else if (isCorrect) cls += " correct-missed";
+        else if (chosen) cls += " wrong-chosen";
+        const mark = isCorrect ? "✓" : chosen ? "✗" : "";
+        return `<span class="${cls}">${escapeHtml(label)}${mark ? ` <span class="fourway-result-mark">${mark}</span>` : ""}</span>`;
+      }).join("");
+      rows.push(`
+        <li class="fourway-result-round">
+          <div class="fourway-result-head"><strong>Round ${r + 1}</strong><span class="muted">${escapeHtml(roundData?.category || "")}</span><span class="fourway-result-delta ${rp >= 0 ? "is-pos" : "is-neg"}">${rp >= 0 ? "+" : ""}${rp}</span></div>
+          <div class="fourway-result-chips">${chips}</div>
+        </li>`);
+    }
+    return `
+      <section class="card player-card fourway-player-card">
+        <h2>4-Way ${teamPill}</h2>
+        <div class="fourway-results">
+          <h3>${getSnark("player.fourway.resultsTitle", "Results")}</h3>
+          <p class="fourway-total">${getSnark("player.fourway.totalLabel", "Total")}: <strong>${total}</strong> pts</p>
+          <ul class="fourway-result-list">${rows.join("") || `<li class='muted'>No rounds played.</li>`}</ul>
+          <p class="muted">${getSnark("player.fourway.waitingHostContinue", "Waiting for the host to continue...")}</p>
         </div>
-        <p>Round points: <strong>${fw.pointsEarned[trackKey] - (Object.values(fw.responses[trackKey] || {}).reduce((sum, sel, idx) => {
-          if (idx >= fw.currentRound) return sum;
-          const roundCorrectSet = new Set(fw.rounds[idx].correct);
-          let rp = 0;
-          for (let i = 0; i < 4; i++) {
-            const isCorrect = roundCorrectSet.has(i);
-            const isSelected = (sel || []).includes(i);
-            if (isCorrect && isSelected) rp += FOURWAY_CORRECT_POINTS;
-            else if (!isCorrect && isSelected) rp -= FOURWAY_INCORRECT_PENALTY;
-            else if (isCorrect && !isSelected) rp -= FOURWAY_INCORRECT_PENALTY;
-          }
-          return sum + rp;
-        }, 0)) || 0}</strong> | Total: <strong>${trackPoints}</strong> pts</p>
-        <p class="muted">${getSnark("player.fourway.waitingHostContinue", "Waiting for the host to continue...")}</p>
-      </div>
-    `;
-  } else {
-    body = `
-      ${timerHtml}
-      <p class="muted">${getSnark("player.fourway.roundPrompt", "Round {current} of {total}: {category}", { current: fw.currentRound + 1, total: fw.rounds.length, category: escapeHtml(roundData?.category || "") })}</p>
-      <div class="fourway-options">
-        ${options.map((opt, i) => renderOption(i, opt)).join("")}
-      </div>
-      ${answered && fw.mode === "timed" ? `<p class="fourway-done">${getSnark("player.fourway.submittedWaiting", "Submitted! Waiting for other players...")}</p>` : ""}
-      ${!answered ? `<button type="button" class="primary-action fourway-submit" data-fourway-submit>${getSnark("player.fourway.submitButton", "Submit")}</button>` : ""}
-    `;
+      </section>`;
   }
 
+  const head = `<h2>4-Way ${teamPill}</h2>${timerHtml}`;
+
+  if (isTimed) {
+    const playerRound = getFourwayTrackRound(fw, trackKey);
+    const scoredSoFar = Number(fw.pointsEarned[trackKey] || 0);
+    if (playerRound >= fw.rounds.length) {
+      return `
+        <section class="card player-card fourway-player-card">
+          ${head}
+          <div class="fourway-done-block">
+            <p class="fourway-done">${getSnark("player.fourway.allRoundsDone", "All rounds submitted!")}</p>
+            <p class="muted">${getSnark("player.fourway.waitingResults", "Waiting for the timer or the other players to finish...")}</p>
+            <p>${getSnark("player.fourway.scoreSoFar", "Score so far")}: <strong>${scoredSoFar}</strong> pts</p>
+          </div>
+        </section>`;
+    }
+    const roundData = fw.rounds[playerRound] || {};
+    const localSel = getFourwayLocalSelection(trackKey, playerRound);
+    let lastResult = "";
+    if (playerRound > 0 && myResponses[playerRound - 1] !== undefined) {
+      const prev = fw.rounds[playerRound - 1];
+      const prevPts = fourwayRoundPoints(prev, myResponses[playerRound - 1], fw.correctPoints, fw.penaltyPoints);
+      lastResult = `<p class="fourway-last-result">${getSnark("player.fourway.lastRound", "Last round")}: <strong>${prevPts >= 0 ? "+" : ""}${prevPts}</strong> pts</p>`;
+    }
+    return `
+      <section class="card player-card fourway-player-card">
+        ${head}
+        <p class="fourway-progress">${getSnark("player.fourway.roundPrompt", "Round {current} of {total}: {category}", { current: playerRound + 1, total: fw.rounds.length, category: roundData?.category || "" })}</p>
+        <div class="fourway-options">
+          ${renderOptions(playerRound, roundData, localSel)}
+        </div>
+        ${lastResult}
+        <button type="button" class="primary-action fourway-submit" data-fourway-submit data-round="${playerRound}" ${localSel.length ? "" : "disabled"}>${getSnark("player.fourway.submitButton", "Submit")}</button>
+        ${localSel.length ? "" : `<p class="setting-helper">${getSnark("player.fourway.pickAtLeastOne", "Pick at least one option.")}</p>`}
+      </section>`;
+  }
+
+  // Host-paced: one shared round at a time.
+  const roundData = fw.rounds[fw.currentRound] || {};
+  const sel = myResponses[fw.currentRound];
+  const answered = sel !== undefined;
+  const revealed = Boolean(fw.roundRevealed);
+  const progress = getSnark("player.fourway.roundPrompt", "Round {current} of {total}: {category}", { current: fw.currentRound + 1, total: fw.rounds.length, category: roundData?.category || "" });
+
+  if (answered || revealed) {
+    const roundPts = answered ? fourwayRoundPoints(roundData, sel, fw.correctPoints, fw.penaltyPoints) : fourwayMissedRoundPoints(roundData, fw.penaltyPoints);
+    const status = answered
+      ? `<p class="fourway-done">${revealed
+        ? `${getSnark("player.fourway.roundScore", "Round score")}: <strong>${roundPts >= 0 ? "+" : ""}${roundPts}</strong> pts`
+        : getSnark("player.fourway.submittedWaitingReveal", "Submitted! Waiting for the host to reveal the round...")}</p>`
+      : `<p class="fourway-done is-missed">${getSnark("player.fourway.didNotAnswer", "You didn't answer this round.")}</p>`;
+    return `
+      <section class="card player-card fourway-player-card">
+        ${head}
+        <p class="fourway-progress">${progress}</p>
+        <div class="fourway-options">
+          ${renderOptions(fw.currentRound, roundData, sel || [], { reveal: revealed, disabled: true })}
+        </div>
+        ${status}
+        ${revealed ? `<p class="muted">${getSnark("player.fourway.waitingHostContinue", "Waiting for the host to continue...")}</p>` : ""}
+      </section>`;
+  }
+
+  const localSel = getFourwayLocalSelection(trackKey, fw.currentRound);
   return `
     <section class="card player-card fourway-player-card">
-      <h2>4-Way ${teamPill}</h2>
-      ${body}
-    </section>
-  `;
+      ${head}
+      <p class="fourway-progress">${progress}</p>
+      <div class="fourway-options">
+        ${renderOptions(fw.currentRound, roundData, localSel)}
+      </div>
+      <button type="button" class="primary-action fourway-submit" data-fourway-submit data-round="${fw.currentRound}" ${localSel.length ? "" : "disabled"}>${getSnark("player.fourway.submitButton", "Submit")}</button>
+      ${localSel.length ? "" : `<p class="setting-helper">${getSnark("player.fourway.pickAtLeastOne", "Pick at least one option.")}</p>`}
+    </section>`;
 }
 
 function renderFourwayAudienceDisplay(settings, players) {
@@ -10160,7 +10394,6 @@ function renderFourwayAudienceDisplay(settings, players) {
   const producerIds = getSafeState("producerIds", []);
   const participants = players.filter(p => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
   const assignments = normalizeTeamAssignments(getTeamAssignments(), players, controllerId);
-  const isSharedTeam = settings.teamModeEnabled && settings.teamScoringMode === "shared";
 
   if (!fw.active) {
     return `
@@ -10171,47 +10404,70 @@ function renderFourwayAudienceDisplay(settings, players) {
       </main>`;
   }
 
+  const isTimed = fw.mode === "timed";
+  const revealed = Boolean(fw.roundRevealed);
+  const totalRounds = fw.rounds.length;
   const tracks = getFourwayTracks(settings, assignments, participants);
-  const roundData = fw.rounds[fw.currentRound];
-  const fixedOptions = fw.fixedOptions;
-  const rotatingOption = roundData?.rotatingOption || "";
-  const options = [...fixedOptions, rotatingOption];
 
   const standings = tracks.map(track => {
     const trackResponses = fw.responses[track] || {};
-    const trackPoints = fw.pointsEarned[track] || 0;
-    const rep = participants.find(p => getTeamTrackKey(p.id, settings, assignments) === track) || null;
-    const label = TEAM_COLORS.includes(track)
-      ? `Team ${track}` + (rep ? ` <small>(${escapeHtml(getPlayerName(rep))})</small>` : "")
-      : escapeHtml(getPlayerName(rep) || track);
-    const parsedTrack = parseCoopScoreKey(track);
-    const displayLabel = parsedTrack ? escapeHtml(getCoopKeyDisplayName(track, participants)) : label;
-    return { track, points: trackPoints, label: displayLabel, responses: trackResponses };
+    const trackPoints = Number(fw.pointsEarned[track] || 0);
+    const answeredCount = Math.min(getFourwayTrackRound(fw, track), totalRounds);
+    const currentAnswered = trackResponses[fw.currentRound] !== undefined;
+    return {
+      track,
+      points: trackPoints,
+      label: fourwayTrackLabel(track, participants, settings, assignments),
+      answeredCount,
+      currentAnswered,
+    };
   }).sort((a, b) => b.points - a.points);
 
-  const standingsHtml = standings.map(({ points, label }, idx) => {
+  const standingsHtml = standings.map(({ points, label, answeredCount, currentAnswered }, idx) => {
     const medal = idx < 3 ? getRankBadgeHtml(idx + 1) : "";
     const rank = medal ? `<span class="standings-rank">${medal}</span>` : `<span class="standings-rank">${idx + 1}.</span>`;
-    return `<li>${rank}<strong>${label}</strong> — <span class="standings-score">${points} pts</span></li>`;
+    const progress = isTimed
+      ? `<span class="fourway-standings-progress">${answeredCount}/${totalRounds}</span>`
+      : (currentAnswered ? `<span class="fourway-standings-check" title="answered">✓</span>` : `<span class="fourway-standings-check is-waiting">…</span>`);
+    return `<li>${rank}<strong>${label}</strong> ${progress} <span class="standings-score">${points} pts</span></li>`;
   }).join("");
 
-  const timerHtml = fw.mode === "timed" && fw.phase === "playing"
-    ? `<div class="audience-timer-row"><span class="audience-timer-label">${getSnark("audience.fourway.timeLeftLabel", "Time left")}</span><span class="audience-timer"><strong data-fourway-time-left>${fw.timeEndsAt ? formatSeconds(Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 1000))) : getSnark("audience.fourway.noTimerLabel", "No timer")}</strong></span></div>`
+  const timerHtml = isTimed && fw.phase === "playing"
+    ? `<div class="audience-timer-row"><span class="audience-timer-label">${getSnark("audience.fourway.timeLeftLabel", "Time left")}</span><span class="audience-timer"><strong data-fourway-time-left>${(() => {
+      const cs = getFourwayTimeLeftCs(fw);
+      return cs === null ? getSnark("audience.fourway.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`;
+    })()}</strong></span></div>`
     : "";
 
-  const roundHtml = fw.phase === "playing"
-    ? `<div class="fourway-audience-question"><h2>${getSnark("audience.fourway.questionTitle", "Round {current} of {total}", { current: fw.currentRound + 1, total: fw.rounds.length })}</h2><p class="fourway-category">${escapeHtml(roundData?.category || "")}</p><div class="fourway-options-audience">${options.map((opt, i) => {
-      const isCorrect = roundData?.correct?.includes(i);
-      return `<span class="fourway-option-audience ${isCorrect ? "correct" : ""}">${escapeHtml(opt)}</span>`;
-    }).join("")}</div></div>`
-    : "";
+  let roundHtml = "";
+  if (fw.phase === "playing") {
+    if (isTimed) {
+      roundHtml = `<div class="fourway-audience-question fourway-audience-race">
+        <p class="audience-pill audience-pill-minigame">${getSnark("audience.fourway.racePill", "Race")}</p>
+        <h2>${getSnark("audience.fourway.raceTitle", "All players answering at their own pace")}</h2>
+        <p class="muted">${getSnark("audience.fourway.raceHint", "Each player advances to the next round when they submit. The shared timer ends the game.")}</p>
+      </div>`;
+    } else {
+      const roundData = fw.rounds[fw.currentRound] || {};
+      const options = [...fw.fixedOptions, roundData?.rotatingOption || ""];
+      roundHtml = `<div class="fourway-audience-question">
+        <h2>${getSnark("audience.fourway.questionTitle", "Round {current} of {total}", { current: fw.currentRound + 1, total: totalRounds })}</h2>
+        <p class="fourway-category">${escapeHtml(roundData?.category || "")}</p>
+        <div class="fourway-options-audience">${options.map((opt, i) => {
+          const isCorrect = revealed && roundData?.correct?.includes(i);
+          return `<span class="fourway-option-audience ${isCorrect ? "correct" : ""}">${escapeHtml(opt)}</span>`;
+        }).join("")}</div>
+        ${revealed ? `<p class="fourway-audience-reveal">${getSnark("audience.fourway.revealed", "Answers revealed")}</p>` : ""}
+      </div>`;
+    }
+  }
 
   const resultsHtml = fw.phase === "results"
     ? `<section class="card audience-card audience-primary"><div class="audience-standings-head"><h2>${getSnark("audience.fourway.finalStandings", "Final Standings")}</h2></div><ul class="bingo-standings audience-standings-big">${standingsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul></section>`
     : `<section class="card audience-card audience-primary"><div class="audience-standings-head"><h2>${getSnark("audience.fourway.standings", "Standings")}</h2></div><ul class="bingo-standings audience-standings-big">${standingsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul></section>`;
 
   return `
-    <main class="layout audience-layout" data-fourway-active="true" data-round-status="open">
+    <main class="layout audience-layout" data-fourway-active="true" data-round-status="${fw.phase === "results" ? "closed" : "open"}">
       <header class="hero audience-hero">
         <div class="audience-hero-main"><p class="prejoin-kicker">Audience display · <span class="audience-pill audience-pill-minigame">4-Way</span></p><h1 class="audience-title">4-Way</h1><p class="muted">${getSnark("audience.misc.roomPrefix", `Room ${getRoomCode() || "..."}`, { code: getRoomCode() || "..." })}</p></div>
       </header>
@@ -10226,90 +10482,148 @@ function renderFourwayHostPanel(settings, players) {
   if (!isHost()) return `<section class="card host-panel"><p>Producers cannot control 4-Way. The host must manage it.</p></section>`;
   const fw = getFourway();
   const controllerId = getControllerId();
-  const producerIds = getSafeState("producerIds", []);
   const assignments = normalizeTeamAssignments(getTeamAssignments(), players, controllerId);
-  const isSharedTeam = settings.teamModeEnabled && settings.teamScoringMode === "shared";
-  const tracks = getFourwayTracks(settings, assignments, players);
+  const liveTracks = getFourwayTracks(settings, assignments, players);
+  const totalRounds = fw.rounds.length;
+  const isTimed = fw.mode === "timed";
 
   if (!fw.active) {
-    const fixedOpts = fw.fixedOptions.map((o, i) => `<div class="fourway-setup-fixed">Fixed ${i + 1}: ${escapeHtml(o || "—")}</div>`).join("");
-    const roundsHtml = fw.rounds.map((r, i) => `
-      <div class="fourway-setup-round">
-        <strong>Round ${i + 1}</strong> — Category: ${escapeHtml(r.category || "—")} | Rotating: ${escapeHtml(r.rotatingOption || "—")} | Correct: ${(r.correct || []).map(c => c + 1).join(", ")}
-      </div>`).join("");
+    const fixedOpts = fw.fixedOptions.map((o, i) => `<li><span class="fourway-setup-num">${i + 1}</span>${escapeHtml(o || "—")}</li>`).join("");
+    const roundsHtml = fw.rounds.map((r, i) => {
+      const opts = [...fw.fixedOptions, r.rotatingOption || ""];
+      const correct = (r.correct || []).map(c => opts[c]).filter(Boolean);
+      return `
+        <li class="fourway-setup-round">
+          <div class="fourway-setup-round-head"><strong>Round ${i + 1}</strong><span class="muted">${escapeHtml(r.category || "—")}</span></div>
+          <div class="fourway-setup-round-opts">${opts.map((opt, oi) => `<span class="fourway-setup-opt${(r.correct || []).includes(oi) ? " is-correct" : ""}">${escapeHtml(opt || "—")}</span>`).join("")}</div>
+          <div class="muted fourway-setup-answer">${getSnark("host.fourway.correctLabel", "Correct")}: ${escapeHtml(correct.join(", ") || "—")}</div>
+        </li>`;
+    }).join("");
+    const secondsOptions = FOURWAY_TIMED_OPTIONS.map(sec =>
+      `<option value="${sec}" ${Number(fw.timedSeconds) === sec ? "selected" : ""}>${sec === 0 ? getSnark("host.fourway.noTimerOption", "No timer") : `${sec}s`}</option>`
+    ).join("");
+    const noRounds = !fw.fixedOptions.length || !fw.rounds.length;
     return `
       <section class="card host-panel fourway-host-panel">
         <h2>4-Way Setup</h2>
-        <p class="muted">3 fixed options + 1 rotating per round. Players pick which apply. +500 per correct pick, −500 per wrong/missed.</p>
-        <div class="fourway-setup-fixed-options">${fixedOpts}</div>
-        <div class="fourway-setup-rounds">${roundsHtml || "<p class='muted'>No rounds configured.</p>"}</div>
-        <div class="host-actions" style="margin-top:0.9rem">
-          <button type="button" class="primary-action" data-fourway-start="timed" ${!fw.fixedOptions.length || !fw.rounds.length ? "disabled" : ""}>Start Timed</button>
-          <button type="button" class="primary-action" data-fourway-start="hostPaced" ${!fw.fixedOptions.length || !fw.rounds.length ? "disabled" : ""}>Start Host-Paced</button>
+        <p class="muted">3 fixed options + 1 rotating per round. Players pick which apply. +${normalizeFourwayPoints(fw.correctPoints, FOURWAY_CORRECT_POINTS, 1)} per correct box, −${normalizeFourwayPoints(fw.penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0)} per wrong box.</p>
+        <div class="fourway-setup-fixed-options">
+          <h3>${getSnark("host.fourway.fixedOptionsTitle", "Fixed options")}</h3>
+          <ol class="fourway-setup-fixed-list">${fixedOpts || "<li class='muted'>None configured.</li>"}</ol>
         </div>
-        <div class="host-actions" style="margin-top:0.6rem">
+        <div class="fourway-setup-rounds">
+          <h3>${getSnark("host.fourway.roundsTitle", "Rounds")}</h3>
+          <ul class="fourway-setup-round-list">${roundsHtml || "<li class='muted'>No rounds configured.</li>"}</ul>
+        </div>
+        <label class="fourway-timed-label">${getSnark("host.fourway.timedSecondsLabel", "Timed mode length")}
+          <select data-fourway-timed-seconds>${secondsOptions}</select>
+        </label>
+        <div class="host-actions fourway-start-actions">
+          <button type="button" class="primary-action" data-fourway-start="timed" ${noRounds ? "disabled" : ""}>${getSnark("host.fourway.startTimed", "Start Timed")}</button>
+          <button type="button" class="primary-action" data-fourway-start="hostPaced" ${noRounds ? "disabled" : ""}>${getSnark("host.fourway.startHostPaced", "Start Host-Paced")}</button>
+        </div>
+        <div class="host-actions">
           <button type="button" data-fourway-exit>Return to buzzer mode</button>
         </div>
       </section>
     `;
   }
 
-  // Live / Results view
-  const roundData = fw.rounds[fw.currentRound];
-  const fixedOptions = fw.fixedOptions;
-  const rotatingOption = roundData?.rotatingOption || "";
-  const options = [...fixedOptions, rotatingOption];
+  const startTracks = Array.isArray(fw.trackKeys) && fw.trackKeys.length ? fw.trackKeys : liveTracks;
+  const trackKeys = [...new Set([...startTracks, ...liveTracks])];
+  const currentRoundData = fw.rounds[fw.currentRound] || {};
+  const revealed = Boolean(fw.roundRevealed) || fw.phase === "results";
 
-  const trackRows = tracks.map(track => {
+  const trackRows = trackKeys.map(track => {
     const trackResponses = fw.responses[track] || {};
-    const trackPoints = fw.pointsEarned[track] || 0;
-    const rep = players.find(p => getTeamTrackKey(p.id, settings, assignments) === track) || null;
-    const parsedTrack = parseCoopScoreKey(track);
-    const label = parsedTrack ? escapeHtml(getCoopKeyDisplayName(track, players)) : (TEAM_COLORS.includes(track) ? `Team ${track}` + (rep ? ` <small>(${escapeHtml(getPlayerName(rep))})</small>` : "") : escapeHtml(getPlayerName(rep) || track));
-    const currentSel = trackResponses[fw.currentRound] || [];
-    return { track, points: trackPoints, label, currentSel };
+    const answeredCount = Math.min(getFourwayTrackRound(fw, track), totalRounds);
+    const currentAnswered = trackResponses[fw.currentRound] !== undefined;
+    const points = Number(fw.pointsEarned[track] || 0);
+    return {
+      track,
+      points,
+      label: fourwayTrackLabel(track, players, settings, assignments),
+      answeredCount,
+      currentAnswered,
+      currentSel: Array.isArray(trackResponses[fw.currentRound]) ? trackResponses[fw.currentRound] : [],
+    };
   }).sort((a, b) => b.points - a.points);
 
-  const trackRowsHtml = trackRows.map(({ points, label, currentSel }) => {
-    const selHtml = currentSel.length ? currentSel.map(i => `<span class="fourway-host-sel ${roundData?.correct?.includes(i) ? "correct" : "wrong"}">${i + 1}</span>`).join(" ") : "—";
-    return `<li><strong>${label}</strong> — ${points} pts — Selection: ${selHtml}</li>`;
+  const trackRowsHtml = trackRows.map(({ points, label, answeredCount, currentAnswered, currentSel }) => {
+    let status;
+    if (fw.phase === "results" || revealed) {
+      const roundPts = currentAnswered ? fourwayRoundPoints(currentRoundData, currentSel, fw.correctPoints, fw.penaltyPoints) : fourwayMissedRoundPoints(currentRoundData, fw.penaltyPoints);
+      status = `<span class="fourway-host-status ${roundPts >= 0 ? "is-pos" : "is-neg"}">${roundPts >= 0 ? "+" : ""}${roundPts}</span>`;
+    } else if (isTimed) {
+      status = `<span class="fourway-host-progress">${answeredCount}/${totalRounds}</span>`;
+    } else {
+      status = currentAnswered
+        ? `<span class="fourway-host-progress is-done">${getSnark("host.fourway.answered", "Answered")}</span>`
+        : `<span class="fourway-host-progress is-waiting">${getSnark("host.fourway.waiting", "Waiting")}</span>`;
+    }
+    return `<li>${status}<strong>${label}</strong> <span class="standings-score">${points} pts</span></li>`;
   }).join("");
 
   if (fw.phase === "results") {
     return `
       <section class="card host-panel fourway-host-panel">
-        <h2>4-Way — Results</h2>
-        <p class="muted">Round ${fw.currentRound + 1} of ${fw.rounds.length}: ${escapeHtml(roundData?.category || "")}</p>
-        <div class="fourway-options-result">
-          ${options.map((opt, i) => `<span class="fourway-option-result ${roundData?.correct?.includes(i) ? "correct" : ""}">${escapeHtml(opt)}</span>`).join("")}
-        </div>
-        <ul class="fourway-standings">${trackRowsHtml || "<li class='muted'>No players.</li>"}</ul>
-        <div class="host-actions" style="margin-top:0.9rem">
-          ${fw.currentRound + 1 < fw.rounds.length ? `<button type="button" class="primary-action" data-fourway-next>Next Round</button>` : ""}
-          <button type="button" data-fourway-end>End 4-Way</button>
+        <h2>4-Way — ${getSnark("host.fourway.resultsTitle", "Results")}</h2>
+        <p class="muted">${getSnark("host.fourway.resultsSummary", "Rounds complete: {total}", { total: totalRounds })}</p>
+        <ul class="fourway-standings">${trackRowsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul>
+        <div class="host-actions">
+          <button type="button" data-fourway-reset>${getSnark("host.fourway.resetButton", "Reset 4-Way")}</button>
           <button type="button" data-fourway-exit>Return to buzzer mode</button>
         </div>
       </section>
     `;
   }
 
-  // Live view
-  const timerHtml = fw.mode === "timed"
-    ? `<div class="fourway-timer">${getSnark("host.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left">${fw.timeEndsAt ? formatSeconds(Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 1000))) : getSnark("host.fourway.noTimerLabel", "No timer")}</strong></div>`
+  const timerHtml = isTimed
+    ? `<div class="fourway-timer">${getSnark("host.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left>${(() => {
+        const cs = getFourwayTimeLeftCs(fw);
+        return cs === null ? getSnark("host.fourway.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`;
+      })()}</strong></div>`
     : "";
 
+  if (isTimed) {
+    const finishedCount = trackRows.filter(t => t.answeredCount >= totalRounds).length;
+    return `
+      <section class="card host-panel fourway-host-panel">
+        <h2>4-Way — ${getSnark("host.fourway.timedTitle", "Timed")}</h2>
+        <p class="muted">${getSnark("host.fourway.timedHint", "Players answer all rounds at their own pace. The shared timer ends the game.")}</p>
+        ${timerHtml}
+        <p class="fourway-progress">${getSnark("host.fourway.finishedCount", "{done} of {total} finished all rounds", { done: finishedCount, total: trackRows.length })}</p>
+        <ul class="fourway-standings">${trackRowsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul>
+        <div class="host-actions">
+          <button type="button" class="primary-action" data-fourway-end>${getSnark("host.fourway.endNow", "End 4-Way now")}</button>
+          <button type="button" data-fourway-exit>Return to buzzer mode</button>
+        </div>
+      </section>
+    `;
+  }
+
+  const options = [...fw.fixedOptions, currentRoundData.rotatingOption || ""];
+  const optionsHtml = options.map((opt, i) => {
+    const isCorrect = revealed && (currentRoundData.correct || []).includes(i);
+    return `<span class="fourway-option-live${isCorrect ? " is-correct" : ""}">${escapeHtml(opt || "—")}</span>`;
+  }).join("");
+  const canNext = fw.currentRound + 1 < totalRounds;
   return `
     <section class="card host-panel fourway-host-panel">
-      <h2>4-Way — Live ${fw.mode === "timed" ? "(Timed)" : "(Host-Paced)"}</h2>
-      <p class="muted">Round ${fw.currentRound + 1} of ${fw.rounds.length}: ${escapeHtml(roundData?.category || "")}</p>
-      ${timerHtml}
-      <div class="fourway-options-live">
-        ${options.map((opt, i) => `<span class="fourway-option-live ${roundData?.correct?.includes(i) ? "correct" : ""}">${escapeHtml(opt)}</span>`).join("")}
-      </div>
-      <ul class="fourway-standings">${trackRowsHtml || "<li class='muted'>No players.</li>"}</ul>
-      <div class="host-actions" style="margin-top:0.9rem">
-        ${fw.mode === "hostPaced" && fw.currentRound + 1 < fw.rounds.length ? `<button type="button" class="primary-action" data-fourway-next>Next Round</button>` : ""}
-        <button type="button" data-fourway-end>End 4-Way</button>
+      <h2>4-Way — ${getSnark("host.fourway.hostPacedTitle", "Host-Paced")}</h2>
+      <p class="fourway-progress">${getSnark("host.fourway.roundProgress", "Round {current} of {total}: {category}", { current: fw.currentRound + 1, total: totalRounds, category: currentRoundData.category || "" })}</p>
+      <div class="fourway-options-live">${optionsHtml}</div>
+      ${revealed
+        ? `<p class="fourway-audience-reveal">${getSnark("host.fourway.revealed", "Answers revealed")}</p>`
+        : `<p class="muted">${getSnark("host.fourway.waitingSubmit", "Waiting for players to submit, then reveal.")}</p>`}
+      <ul class="fourway-standings">${trackRowsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul>
+      <div class="host-actions">
+        ${revealed
+          ? (canNext
+            ? `<button type="button" class="primary-action" data-fourway-next>${getSnark("host.fourway.nextRound", "Next Round")}</button>`
+            : `<button type="button" class="primary-action" data-fourway-end>${getSnark("host.fourway.showResults", "Show Results")}</button>`)
+          : `<button type="button" class="primary-action" data-fourway-reveal>${getSnark("host.fourway.revealButton", "Reveal Answers")}</button>`}
+        <button type="button" data-fourway-end>${getSnark("host.fourway.endNow", "End 4-Way now")}</button>
         <button type="button" data-fourway-exit>Return to buzzer mode</button>
       </div>
     </section>
@@ -11470,7 +11784,10 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
   if (isFibbageMode()) return renderFibbagePlayerPanel(settings, mePlayer);
   if (isQuixortMode()) return renderQuixortPlayerPanel(settings, mePlayer);
   if (isRoadkillMode()) return renderRoadkillPlayerPanel(settings, mePlayer);
-  if (isFourwayMode()) return renderFourwayPlayerPanel(settings, mePlayer);
+  if (isFourwayMode()) {
+    if (isControllerPlayer() || isProducer()) return "";
+    return renderFourwayPlayerPanel(settings, mePlayer);
+  }
   console.log("renderBuzzerPanel: status=", round?.status, "timeLeftCs=", timeLeftCs, "me=", mePlayer?.id);
   // Host/producer have the full host panel already — no buzzer card needed.
   if (isControllerPlayer() || isProducer()) {
@@ -13329,6 +13646,8 @@ function episodeRunLoad(index) {
     setState("fourway", {
       ...freshFourwayState(),
       fixedOptions: [...item.fixedOptions],
+      correctPoints: normalizeFourwayPoints(item.correctPoints, FOURWAY_CORRECT_POINTS, 1),
+      penaltyPoints: normalizeFourwayPoints(item.penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0),
       rounds: item.rounds.map(r => ({
         category: r.category,
         rotatingOption: r.rotatingOption,
@@ -15433,6 +15752,42 @@ function render() {
     return;
   }
 
+  if (isFourwayMode()) {
+    const fwBody = showAdminData ? `
+      ${renderHostSettings(settings, round, timeLeftCs, players, controller?.id || null)}
+      ${renderBroadcastHostCard()}
+      ${renderEpisodeHostCard()}
+      <section class="grid">
+        ${renderScores(players, scores, "score-card-host")}
+      </section>
+      ${renderLog(gameLog, settings)}` : `
+      <section class="grid grid-single">
+        ${renderEpisodePromptBanner()}
+        ${renderBuzzerPanel(settings, round, mePlayer, timeLeftCs)}
+        ${showScoresToPlayers ? renderScores(players, scores) : (renderAllianceTeammateCard(players, scores) || renderHiddenPanel(getSnark("player.scores.scoresTitle", "Scores"), getSnark("player.scores.scoresHidden", "Only the Host can view scores right now.")))}
+      </section>` ;
+    const _html_fourway = `
+      <main class="layout" data-fourway-active="true">
+        <header class="hero">
+          <div>
+            <h1>4-Way</h1>
+            <p class="muted" style="margin-bottom:0.15rem">${getSnark("player.misc.roomCodeLabel", "Room code")}</p>
+            <div class="room-code-badge">${getRoomCode() || "..."}</div>
+          </div>
+          <div class="hero-meta">
+            <span>${getSnark("player.misc.youLabel", `You: ${getPlayerName(mePlayer)}`, { name: getPlayerName(mePlayer) })}</span>
+            <span>${getSnark("player.misc.hostLabel", `Host: ${controller ? getPlayerName(controller) : "-"}`, { name: controller ? getPlayerName(controller) : "-" })}</span>
+          </div>
+        </header>
+        ${fwBody}
+      </main>
+    `;
+    mountView(mount, _html_fourway, "fourway");
+    lastUiSignature = getUiSignature();
+    requestAnimationFrame(()=>{ try{ if(!isAudienceDisplayClient()) applyScoreDeltas(scoreDeltas); }catch{}});
+    return;
+  }
+
   const _html_default = `
     <main class="layout"${round.screw?.active ? ' data-screw-active="true"' : ""}${isBuzzersOpenFlash(settings, round) ? ' data-buzzers-open="true"' : ""} data-round-status="${escapeHtml(round.status || "idle")}">
       <header class="hero">
@@ -15863,15 +16218,25 @@ function bindEvents() {
     startFourway(mode);
   }));
   delegate("click", "[data-fourway-next]", requireHost(() => nextFourwayQuestion()));
+  delegate("click", "[data-fourway-reveal]", requireHost(() => revealFourwayRound()));
   delegate("click", "[data-fourway-end]", requireHost(() => finalizeFourway()));
+  delegate("click", "[data-fourway-reset]", requireHost(() => resetFourway()));
   delegate("click", "[data-fourway-exit]", requireHost(() => exitFourway()));
+  delegate("change", "[data-fourway-timed-seconds]", requireHost((e, sel) => {
+    setFourwayTimedSeconds(sel.value);
+  }));
   delegate("click", "[data-fourway-submit]", async (e, btn) => {
     if (isControllerPlayer() || isProducer()) return;
-    const checkboxes = document.querySelectorAll("[data-fourway-answer].is-chosen");
-    const selected = Array.from(checkboxes).map(c => Number(c.dataset.option));
-    const payload = { round: getFourway().currentRound, selected };
+    const fw = getFourway();
+    if (!fw.active) return;
+    const round = Number(btn.dataset.round);
+    if (!Number.isInteger(round) || round < 0) return;
+    const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
+    const trackKey = getTeamTrackKey(me()?.id, getSettings(), assignments);
+    const selected = getFourwayLocalSelection(trackKey, round);
+    if (!selected.length) return;
     try {
-      const result = await RPC.call("fourway-answer", payload, RPC.Mode.HOST);
+      const result = await RPC.call("fourway-answer", { round, selected }, RPC.Mode.HOST);
       if (result?.ok === false && result?.reason) setBuzzNotice(result.reason);
       else if (result?.message) setBuzzNotice(result.message);
       scheduleRender(render);
@@ -15879,8 +16244,19 @@ function bindEvents() {
   });
   delegate("click", "[data-fourway-answer]", (e, btn) => {
     if (isControllerPlayer() || isProducer()) return;
+    if (btn.disabled) return;
+    const fw = getFourway();
+    if (!fw.active || fw.phase !== "playing") return;
     const option = Number(btn.dataset.option);
-    btn.classList.toggle("is-chosen");
+    const round = Number(btn.dataset.round);
+    if (!Number.isInteger(option) || !Number.isInteger(round)) return;
+    const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
+    const trackKey = getTeamTrackKey(me()?.id, getSettings(), assignments);
+    const current = getFourwayLocalSelection(trackKey, round);
+    const next = current.includes(option)
+      ? current.filter(o => o !== option)
+      : [...current, option];
+    setFourwayLocalSelection(trackKey, round, next);
     scheduleRender(render);
   });
 
@@ -16139,6 +16515,24 @@ function bindEvents() {
     if (prejoinMode !== "creator") return;
     harvestIntoDraft();
     refreshCreator();
+  });
+  // Plain text fields (title, prompt, option labels, 4-Way options, clues…)
+  // don't carry data-ep-harvest, so save the draft the moment focus leaves
+  // them. Without this, clicking out then using Back / reloading (or any
+  // re-render that doesn't harvest first) silently dropped typed text.
+  // Re-render only once focus has fully left the creator (never steal focus
+  // from a field the user just moved into).
+  delegate("focusout", ".ep-layout input:not([data-ep-harvest]):not([type=file]), .ep-layout textarea:not([data-ep-harvest])", (e) => {
+    if (prejoinMode !== "creator") return;
+    harvestIntoDraft();
+    const next = e.relatedTarget;
+    if (next && next.closest && next.closest(".ep-layout")) return;
+    setTimeout(() => {
+      if (prejoinMode !== "creator") return;
+      const active = document.activeElement;
+      if (active && active.closest && active.closest(".ep-layout") && /^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(active.tagName)) return;
+      refreshCreator();
+    }, 0);
   });
 
   // Coop marker details (episode creator). In-place toggles, no re-render.
@@ -17759,6 +18153,14 @@ try {
     // Four-Way test seams
     getFourway,
     startFourway,
+    setFourwayTimedSeconds,
+    fourwayRoundPoints,
+    fourwayMissedRoundPoints,
+    getFourwayTrackRound,
+    getFourwayLocalSelection,
+    setFourwayLocalSelection,
+    clearFourwayLocalSelection,
+    revealFourwayRound,
     nextFourwayQuestion,
     finalizeFourway,
     resetFourway,
@@ -17767,5 +18169,6 @@ try {
     handleFourwayAnswer,
     renderFourwayPlayerPanel,
     renderFourwayAudienceDisplay,
+    renderFourwayHostPanel,
   });
 } catch {}

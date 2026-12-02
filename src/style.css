@@ -1017,106 +1017,443 @@ body:not([data-ui-anims="off"]) .roulette-card .roulette-value {
   font-size: 1.2rem;
 }
 
+/* =============================================================================
+   4-Way (The Category Game) — player, audience, and host surfaces
+   ============================================================================= */
+.fourway-player-card .fourway-progress {
+  margin: 0.4rem 0 0;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.fourway-timer {
+  margin: 0.35rem 0;
+  font-weight: 800;
+  color: var(--amber);
+}
+
 .fourway-options {
-  margin-top: 1rem;
+  margin-top: 0.9rem;
   display: grid;
   gap: 0.6rem;
   grid-template-columns: 1fr;
 }
 
-.fourway-option-btn {
-  min-height: 56px;
-  font-size: 1.2rem;
-}
-
-.fourway-options {
-  margin-top: 1rem;
-  display: grid;
-  gap: 0.6rem;
-  grid-template-columns: 1fr;
-}
-
-.fourway-option-checkbox {
+.fourway-option-toggle {
   width: 100%;
+  min-height: 56px;
   padding: 0.8rem 1rem;
-  margin-bottom: 0.5rem;
-  font-size: 1.2rem;
+  font-size: 1.15rem;
   font-weight: 700;
   color: var(--text);
-  background: none;
+  text-align: left;
+  background: transparent;
   border: 2px solid var(--panel-border);
-  border-radius: 24px;
+  border-radius: 18px;
   cursor: pointer;
-  user-select: none;
-  transition: border-color 0.15s, background 0.15s;
-  position: relative;
+  transition: border-color 0.15s, background 0.15s, transform 0.1s;
 }
 
-.fourway-option-checkbox:hover {
-  border-color: var(--accent, #1db954);
+.fourway-option-toggle:hover:not(:disabled) {
+  border-color: var(--amber);
+  background: rgba(255, 139, 36, 0.12);
 }
 
-.fourway-option-checkbox:hover:not(:disabled) {
-  background: rgba(29, 185, 84, 0.15);
+.fourway-option-toggle:active:not(:disabled) {
+  transform: scale(0.99);
 }
 
-.fourway-option-checkbox:checked {
-  border-color: var(--accent, #1db954);
-  background: var(--accent, #1db954);
-  color: #fff;
+.fourway-option-toggle.is-chosen {
+  border-color: var(--amber);
+  background: rgba(255, 139, 36, 0.22);
+  box-shadow: inset 0 0 0 1px var(--amber);
 }
 
-.fourway-option-checkbox:checked:hover:not(:disabled) {
-  background: rgba(29, 185, 84, 0.3);
+.fourway-option-toggle.is-correct {
+  border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 30%, transparent);
 }
 
-.fourway-option-checkbox:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.fourway-option-toggle.is-missed {
+  border-color: var(--amber);
+  border-style: dashed;
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
 }
 
-/* Checkmark using ::after pseudo-element */
-.fourway-option-checkbox::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 1rem;
-  transform: translateY(-50%);
-  width: 16px;
-  height: 16px;
-  border: 2px solid #fff;
-  border-radius: 4px;
-  background: #1db954;
-  display: none;
+.fourway-option-toggle.is-wrong {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red) 22%, transparent);
 }
 
-.fourway-option-checkbox:checked::after {
-  display: block;
+.fourway-option-toggle:disabled {
+  cursor: default;
+  opacity: 0.85;
 }
 
-/* Draw the checkmark */
-.fourway-option-checkbox:checked::after {
-  content: "";
-  width: 16px;
-  height: 16px;
-  border: 2px solid #fff;
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg);
-  position: absolute;
-  top: 50%;
-  left: 1rem;
-  transform: translateY(-50%) rotate(45deg);
+.fourway-submit {
+  width: 100%;
+  margin-top: 1rem;
 }
 
-/* Hide the default input */
-.fourway-option-checkbox input {
-  position: absolute;
-  opacity: 0;
-  cursor: pointer;
-  height: 1px;
-  width: 1px;
-  left: 0;
-  top: 0;
+.fourway-last-result,
+.fourway-done {
+  margin: 0.6rem 0 0;
+  font-weight: 700;
+  color: var(--green);
+}
+
+.fourway-done.is-missed {
+  color: var(--amber);
+}
+
+.fourway-done-block {
+  text-align: center;
+  padding: 1rem 0.4rem;
+}
+
+.fourway-done-block .fourway-done {
+  font-size: 1.3rem;
+}
+
+/* Results / summary */
+.fourway-results {
+  margin-top: 0.5rem;
+}
+
+.fourway-total {
+  font-size: 1.15rem;
+  margin: 0.35rem 0 0.8rem;
+}
+
+.fourway-result-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.fourway-result-round {
+  border: 1px solid var(--panel-border);
+  border-radius: 12px;
+  padding: 0.55rem 0.7rem;
+  background: var(--bg-1);
+}
+
+.fourway-result-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.fourway-result-head .muted {
+  flex: 1;
+  min-width: 6rem;
+}
+
+.fourway-result-delta {
+  font-weight: 900;
+}
+
+.fourway-result-delta.is-pos {
+  color: var(--green);
+}
+
+.fourway-result-delta.is-neg {
+  color: var(--red);
+}
+
+.fourway-result-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+}
+
+.fourway-result-chip {
+  padding: 0.25rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--panel-border);
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.fourway-result-chip.correct-chosen {
+  border-color: var(--green);
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+
+.fourway-result-chip.correct-missed {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.fourway-result-chip.wrong-chosen {
+  border-color: var(--red);
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+
+.fourway-result-mark {
+  font-weight: 900;
+}
+
+/* Audience */
+.fourway-audience-question {
+  text-align: center;
+  margin: 1rem 0;
+}
+
+.fourway-audience-question h2 {
+  margin-bottom: 0.3rem;
+}
+
+.fourway-category {
+  font-size: 1.5rem;
+  font-weight: 800;
+  color: var(--amber);
+  margin: 0.2rem 0 1rem;
+}
+
+.fourway-options-audience {
+  display: grid;
+  gap: 0.6rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.fourway-option-audience {
+  padding: 0.8rem 1rem;
+  border: 2px solid var(--panel-border);
+  border-radius: 14px;
+  background: var(--bg-1);
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+
+.fourway-option-audience.correct {
+  border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 26%, transparent);
+}
+
+.fourway-audience-reveal {
+  margin-top: 0.8rem;
+  font-weight: 800;
+  color: var(--green);
+}
+
+.fourway-audience-race {
+  padding: 1rem;
+  border: 1px dashed var(--panel-border);
+  border-radius: 14px;
+}
+
+.fourway-standings-progress {
+  display: inline-block;
+  min-width: 3.2rem;
+  text-align: center;
+  font-size: 0.9rem;
+  font-weight: 800;
+  color: var(--amber);
+}
+
+.fourway-standings-check {
+  display: inline-block;
+  min-width: 1.3rem;
+  text-align: center;
+  font-weight: 900;
+  color: var(--green);
+}
+
+.fourway-standings-check.is-waiting {
+  color: var(--muted);
+}
+
+/* Host */
+.fourway-host-panel h3 {
+  margin: 0.8rem 0 0.35rem;
+  font-size: 1rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.fourway-setup-fixed-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.fourway-setup-fixed-list li {
+  display: flex;
+  gap: 0.55rem;
+  align-items: center;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+}
+
+.fourway-setup-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
+  background: var(--amber);
+  color: #14202e;
+  font-weight: 900;
+  font-size: 0.85rem;
+  flex: none;
+}
+
+.fourway-setup-round-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.fourway-setup-round {
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  padding: 0.5rem 0.65rem;
+  background: var(--bg-1);
+}
+
+.fourway-setup-round-head {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+
+.fourway-setup-round-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.4rem;
+}
+
+.fourway-setup-opt {
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 999px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.fourway-setup-opt.is-correct {
+  border-color: var(--green);
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+
+.fourway-setup-answer {
+  margin-top: 0.35rem;
+  font-size: 0.9rem;
+}
+
+.fourway-timed-label {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  margin: 0.9rem 0 0;
+  font-weight: 700;
+}
+
+.fourway-timed-label select {
+  padding: 0.35rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--panel-border);
+  background: var(--bg-1);
+  color: var(--text);
+}
+
+.fourway-options-live {
+  display: grid;
+  gap: 0.5rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0.7rem 0;
+}
+
+.fourway-option-live {
+  padding: 0.55rem 0.75rem;
+  border: 2px solid var(--panel-border);
+  border-radius: 12px;
+  background: var(--bg-1);
+  font-weight: 700;
+}
+
+.fourway-option-live.is-correct {
+  border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 22%, transparent);
+}
+
+.fourway-standings {
+  list-style: none;
+  padding: 0;
+  margin: 0.6rem 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.fourway-standings li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  background: var(--bg-1);
+}
+
+.fourway-standings li strong {
+  flex: 1;
+}
+
+.fourway-host-status {
+  min-width: 3rem;
+  font-weight: 900;
+  text-align: center;
+}
+
+.fourway-host-status.is-pos {
+  color: var(--green);
+}
+
+.fourway-host-status.is-neg {
+  color: var(--red);
+}
+
+.fourway-host-progress {
+  min-width: 3rem;
+  text-align: center;
+  font-size: 0.85rem;
+  font-weight: 800;
+  color: var(--amber);
+}
+
+.fourway-host-progress.is-done {
+  color: var(--green);
+}
+
+.fourway-host-progress.is-waiting {
+  color: var(--muted);
+}
+
+.fourway-start-actions {
+  margin-top: 0.9rem;
 }
 
 .choice-value {
