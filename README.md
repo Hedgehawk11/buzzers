@@ -36,6 +36,7 @@ In no particular order:
  - Bounce gamemode (think Jackbox survey scramble, for lists longer than quixort, this one is probably not happening tho)
  - BINGO/Wendit UI revamp
  - Connections Gamemode
+ - Full screen scoreboard
  - Some love to the main buzzer system
  - Better UI
  - YDKJ The Ride RNG preset for pick-a-value
@@ -80,6 +81,7 @@ No. (someone else must do this beast)
 - Fibbage (truth + lie timers, voting, 1-5x multiplier, hide-scores-mid-game option)
 - Quixort (order 4-9 items + up to 3 trash, block timer, reveal view)
 - Roadkill (episode-creator only: two clues + a streaming connector per pair, 1-12 pairs, configurable points, optional finale)
+- 4-way (Basically like it or leave it from Salty Trivia)
 - Episode runner (pre-set question list with per-question scoring/timing overrides)
 - Audience display
 - Timer display for host companion devices (timer is shown on audience display too)
@@ -117,7 +119,8 @@ Just create an issue
 Just run the thing as you would a node app, as thats what it is or just use the instance [Here](https://buzzers.hedgehawk11.com/)
 
 ## How do I write a question
-It's your choice, just know AI cannot do YDKJ questions... at all
+It's your choice, just know AI cannot do YDKJ questions... at all\
+(See the YDKJ: The Re-Ride floor "The Worst")
 
 USE NODE 20+
 
