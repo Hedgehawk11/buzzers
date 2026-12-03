@@ -96,7 +96,7 @@ No. (someone else must do this beast)
 - Configurable flow (lock-after-buzz, re-buzz, max buzzes per option, close-on-points, 1-600s timers)
 - Per-player host powers (disable buzzer, kick / re-admit, screw-block, rename)
 - Organized labeled menu
-- Handwritten snark
+- Mostly Handwritten snark
 - Coopertition mode (up to 3 players per device, Jeopardy-style control, optional animated avatars)
 - Per-round Analytics
 - Post-Game Review (export / share via code)
@@ -115,6 +115,9 @@ Just create an issue
 
 ## How make work?
 Just run the thing as you would a node app, as thats what it is or just use the instance [Here](https://buzzers.hedgehawk11.com/)
+
+## How do I write a question
+It's your choice, just know AI cannot do YDKJ questions... at all
 
 USE NODE 20+
 
