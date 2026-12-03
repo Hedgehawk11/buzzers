@@ -23,7 +23,7 @@ import {
   updateMeta as epUpdateMeta,
 } from "./episodes/editor.js";
 import { harvestCreatorFields, kindLabel as epKindLabel, episodeOptionLabel as epOptionLabel, renderCreatorScreen } from "./episodes/ui.js";
-import { EPISODE_BINGO_MAX_ROUNDS as EP_MAX_BINGO_ROUNDS, EPISODE_WEN_MAX_ROUNDS as EP_MAX_WEN_ROUNDS, EPISODE_ROADKILL_MAX_ROUNDS as EP_MAX_ROADKILL_ROUNDS, EPISODE_ROADKILL_DEFAULT_CORRECT, EPISODE_ROADKILL_DEFAULT_PENALTY, EPISODE_ROADKILL_WORD_MAX, EPISODE_KINDS as EP_CREATOR_KINDS, effectiveItemSettings as epEffectiveSettings, validateEpisode as epValidateEpisode, isBetaKind as epIsBetaKind } from "./episodes/schema.js";
+import { EPISODE_BINGO_MAX_ROUNDS as EP_MAX_BINGO_ROUNDS, EPISODE_WEN_MAX_ROUNDS as EP_MAX_WEN_ROUNDS, EPISODE_ROADKILL_MAX_ROUNDS as EP_MAX_ROADKILL_ROUNDS, EPISODE_FOURWAY_MAX_ROUNDS as EP_MAX_FOURWAY_ROUNDS, EPISODE_ROADKILL_DEFAULT_CORRECT, EPISODE_ROADKILL_DEFAULT_PENALTY, EPISODE_ROADKILL_WORD_MAX, EPISODE_KINDS as EP_CREATOR_KINDS, EPISODE_COOP_BLOCKED_KINDS as EP_COOP_BLOCKED_KINDS, effectiveItemSettings as epEffectiveSettings, validateEpisode as epValidateEpisode, isBetaKind as epIsBetaKind } from "./episodes/schema.js";
 import { episodeCloudDiagnosis as epCloudDiagnosis, isEpisodeCloudEnabled, loadEpisode as epCloudLoad, overwriteEpisode as epCloudOverwrite, saveEpisode as epCloudSave } from "./episodes/api.js";
 import {
   RESULTS_KIND as RESULTS_KIND_CONST,
@@ -71,6 +71,7 @@ const DEFAULT_SETTINGS = {
   teamScoringMode: "alliance",
   coopertitionEnabled: false,
   coopAllowEdit: false,
+  allianceScoringFairnessEnabled: true,
   disabledCoopSlots: [],
   bingoAlternateViewers: false,
   bingoLessRandom: true,
@@ -224,9 +225,13 @@ let disOrDatRevealUntil = 0;
 let lastAudienceParticipantCount = 0;
 let audienceJoinRefreshTimeout = null;
 let coopKeydownBound = false;
+let normalBuzzerKeydownBound = false;
 let bingoSpaceKeydownBound = false;
 let quixortKeydownBound = false;
 let roadkillKeydownBound = false;
+// 4-Way multi-select is client-local until Submit (shared responses only hold
+// committed answers). Keyed by track+round so advancing rounds starts clean.
+let fourwayLocalSelection = { trackKey: "", round: -1, selected: [] };
 // Quixort trash two-tap confirm is client-local UI state (never shared —
 // one screen arming trash must not arm every screen). Keyed by
 // `${trackKey}:${deckPos}` so a new block auto-disarms a stale arm.
@@ -553,6 +558,39 @@ function isCoopMode(settings = getSettings()) {
   return Boolean(settings.coopertitionEnabled);
 }
 
+// Quirk mode: the four gamemodes that have no native coop slot model still run
+// while coop is on, but each device plays as one unit and points are split
+// evenly across its slots. Native-coop gamemodes never enter this path.
+const QUIRK_MODE_KINDS = new Set(EP_COOP_BLOCKED_KINDS);
+
+function isQuirkMode(settings = getSettings()) {
+  return isCoopMode(settings) && QUIRK_MODE_KINDS.has(settings.inputMode);
+}
+
+// Divide a device's mode total across its live slots. Remainders go one point
+// at a time to the lowest slots, sign-matched. Non-quirk callers get one share
+// so this helper can never alter native-coop scoring.
+function splitQuirkScore(deviceId, total, settings = getSettings()) {
+  const numeric = Number(total);
+  const amount = Number.isFinite(numeric) ? numeric : 0;
+  if (!deviceId) return [{ slot: 0, key: "", delta: amount, name: "" }];
+  if (!isQuirkMode(settings)) return [{ slot: 0, key: deviceId, delta: amount, name: "" }];
+  const count = getCoopSlotCount(deviceId);
+  if (count <= 1) {
+    return [{ slot: 0, key: getCoopScoreKey(deviceId, 0), delta: amount, name: getCoopSlotName(deviceId, 0) }];
+  }
+  const base = Math.trunc(amount / count);
+  let remainder = amount - base * count;
+  const shares = [];
+  for (let slot = 0; slot < count; slot++) {
+    let delta = base;
+    if (remainder > 0) { delta += 1; remainder -= 1; }
+    else if (remainder < 0) { delta -= 1; remainder += 1; }
+    shares.push({ slot, key: getCoopScoreKey(deviceId, slot), delta, name: getCoopSlotName(deviceId, slot) });
+  }
+  return shares;
+}
+
 function getCoopRosters() {
   return getSafeState("coopRosters", {});
 }
@@ -678,7 +716,8 @@ function getCoopControlName(round) {
   return getCoopSlotName(parsed.deviceId, parsed.slot);
 }
 
-// Q/B/P keyboard mapping: 2 players -> Q,P. 3 players -> Q,B,P.
+// Q/B/P keyboard mapping (buzz-in only): 2 players -> Q,P. 3 players -> Q,B,P.
+// Options are picked from each slot's own cluster after control is claimed.
 function getCoopSlotForCode(code, slotCount) {
   if (slotCount <= 1) return 0;
   if (slotCount === 2) {
@@ -692,8 +731,79 @@ function getCoopSlotForCode(code, slotCount) {
   return null;
 }
 
-function getCoopKeyHint(slot, slotCount) {
+// Keyboard option maps. Keyed by `event.code` (physical position) so the
+// mapping survives shift state and non-US layouts. Dots below are option
+// numbers, matching the number printed on each buzzer button.
+const DIAMOND_KEY_OPTIONS = {
+  KeyW: 4, ArrowUp: 4,   // Y (top)
+  KeyA: 3, ArrowLeft: 3, // X (left)
+  KeyS: 1, ArrowDown: 1, // A (bottom)
+  KeyD: 2, ArrowRight: 2,// B (right)
+};
+const GRID_KEY_OPTIONS = {
+  KeyQ: 1, KeyW: 2, KeyE: 3,
+  KeyA: 4, KeyS: 5, KeyD: 6,
+};
+// One 6-key cluster per coop slot; index + 1 is the option number.
+const COOP_CLUSTER_CODES = [
+  ["KeyQ", "KeyW", "KeyE", "KeyA", "KeyS", "KeyD"],         // P1
+  ["KeyG", "KeyH", "KeyJ", "KeyV", "KeyB", "KeyN"],         // P2
+  ["KeyO", "KeyP", "BracketLeft", "KeyL", "Semicolon", "Quote"], // P3
+];
+const KEY_CODE_LABELS = {
+  KeyQ: "Q", KeyW: "W", KeyE: "E", KeyA: "A", KeyS: "S", KeyD: "D",
+  KeyG: "G", KeyH: "H", KeyJ: "J", KeyV: "V", KeyB: "B", KeyN: "N",
+  KeyO: "O", KeyP: "P", BracketLeft: "[", KeyL: "L", Semicolon: ";", Quote: "'",
+};
+
+function getDiamondOptionForCode(code) {
+  return DIAMOND_KEY_OPTIONS[code] || null;
+}
+
+function getGridOptionForCode(code, optionCount) {
+  if (optionCount === 4) {
+    const grid4 = {
+      KeyQ: 1, KeyW: 2, KeyA: 3, KeyS: 4,
+    };
+    return grid4[code] || null;
+  }
+  return GRID_KEY_OPTIONS[code] || null;
+}
+
+// Top-row number keys are a universal fallback (list mode's primary map,
+// options 7-8 everywhere, and 1-option BUZZ rounds).
+function getNumberKeyOption(code) {
+  const match = /^Digit([1-8])$/.exec(code || "");
+  if (!match) return null;
+  const n = Number(match[1]);
+  return n >= 1 && n <= 8 ? n : null;
+}
+
+function getCoopOptionForCode(code, slot, optionCount) {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= COOP_CLUSTER_CODES.length) return null;
+  if (optionCount === 4) {
+    const cluster = COOP_CLUSTER_CODES[slot];
+    for (let i = 0; i < 4; i++) {
+      if (cluster[i] === code) return i + 1;
+    }
+    return null;
+  }
+  const index = COOP_CLUSTER_CODES[slot].indexOf(code);
+  return index < 0 ? null : index + 1;
+}
+
+function getNormalOptionForCode(code, layout, optionCount) {
+  const layoutOption = layout === "grid" ? getGridOptionForCode(code, optionCount)
+    : layout === "list" ? null
+      : getDiamondOptionForCode(code);
+  return layoutOption ?? getNumberKeyOption(code);
+}
+
+function getCoopKeyHint(slot, slotCount, optionCount) {
   if (slotCount <= 1) return "";
+  if (optionCount === 4) {
+    return String(slot + 1);
+  }
   if (slotCount === 2) return slot === 0 ? "Q" : "P";
   return ["Q", "B", "P"][slot] || "";
 }
@@ -1112,6 +1222,38 @@ function getRound() {
 // =============================================================================
 function getScores() {
   return getSafeState("scores", {});
+}
+
+// =============================================================================
+// Alliance scoring fairness: when enabled, adds average score * (maxAllianceSize - currentAllianceSize)
+// to each alliance total to balance scoring between alliances of different sizes.
+//============================================================================
+function getAllianceFairnessData(players, scores, settings, controllerId) {
+  const assignments = normalizeTeamAssignments(getTeamAssignments(), players, controllerId);
+  const teamColors = TEAM_COLORS;
+
+  // Compute per-team size and total score
+  const teamData = teamColors.reduce((acc, color) => {
+    const members = getTeamMembers(color, players, assignments);
+    const memberCount = members.length;
+    const totalScore = members.reduce((sum, m) => sum + Number(scores[m.id] || 0), 0);
+    acc[color] = { memberCount, totalScore };
+    return acc;
+  }, {});
+
+  // Find max alliance size
+  const maxAllianceSize = Math.max(...Object.values(teamData).map((d) => d.memberCount), 0);
+
+  // Compute average score per alliance and fairness adjustment
+  const adjustments = {};
+  for (const color of teamColors) {
+    const { memberCount, totalScore } = teamData[color];
+    const avgScore = memberCount > 0 ? totalScore / memberCount : 0;
+    const adjustment = avgScore * (maxAllianceSize - memberCount);
+    adjustments[color] = { avgScore, memberCount, adjustment };
+  }
+
+  return { maxAllianceSize, adjustments };
 }
 
 // =============================================================================
@@ -1696,16 +1838,24 @@ function getRoadkill() {
 // =============================================================================
 const FOURWAY_CORRECT_POINTS = 500;
 const FOURWAY_INCORRECT_PENALTY = 500;
+const FOURWAY_MAX_POINTS = 10000;
+// One shared countdown for the whole timed game (0 = no timer).
+const FOURWAY_TIMED_OPTIONS = [30, 60, 90, 120, 180, 240, 0];
 
 function freshFourwayState() {
   return {
     active: false,
     phase: "playing", // playing | results
+    mode: null, // timed | hostPaced
     fixedOptions: [],
     rounds: [],
     currentRound: 0,
+    roundRevealed: false,
+    trackKeys: [],
     responses: {},
     pointsEarned: {},
+    correctPoints: FOURWAY_CORRECT_POINTS,
+    penaltyPoints: FOURWAY_INCORRECT_PENALTY,
     timeEndsAt: null,
     timedSeconds: 30,
   };
@@ -1713,6 +1863,89 @@ function freshFourwayState() {
 
 function getFourway() {
   return getSafeState("fourway", freshFourwayState());
+}
+
+function normalizeFourwayTimedSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return 30;
+  return Math.min(Math.trunc(n), 600);
+}
+
+function normalizeFourwayPoints(value, fallback, min) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(FOURWAY_MAX_POINTS, Math.max(min, Math.trunc(n)));
+}
+
+// Per-box scoring for one round: every one of the four options is judged as
+// keep/drop against the correct set. Correct picks selected and wrong picks
+// left unselected both score +correctPoints; the opposite scores −penalty.
+function fourwayRoundPoints(roundData, selected, correctPoints, penaltyPoints) {
+  const plus = normalizeFourwayPoints(correctPoints, FOURWAY_CORRECT_POINTS, 1);
+  const minus = normalizeFourwayPoints(penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0);
+  const correctSet = new Set(Array.isArray(roundData?.correct) ? roundData.correct : []);
+  const selectedSet = new Set(Array.isArray(selected) ? selected : []);
+  let pts = 0;
+  for (let i = 0; i < 4; i++) {
+    const isCorrect = correctSet.has(i);
+    const isSelected = selectedSet.has(i);
+    if (isCorrect === isSelected) pts += plus;
+    else pts -= minus;
+  }
+  return pts;
+}
+
+// A round with no submission makes no calls, so it only loses the penalty for
+// each correct option that went unpicked (never a reward for blank wrongs).
+function fourwayMissedRoundPoints(roundData, penaltyPoints) {
+  const minus = normalizeFourwayPoints(penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0);
+  const correctCount = new Set(Array.isArray(roundData?.correct) ? roundData.correct : []).size;
+  return -minus * correctCount;
+}
+
+// Timed mode is self-paced: each track plays rounds in order. Returns the
+// first round the track has not answered yet, or rounds.length when done.
+function getFourwayTrackRound(fw, trackKey) {
+  const resps = fw.responses?.[trackKey] || {};
+  for (let i = 0; i < (fw.rounds?.length || 0); i++) {
+    if (resps[i] === undefined) return i;
+  }
+  return fw.rounds?.length || 0;
+}
+
+function getFourwayTimeLeftCs(fw) {
+  if (!fw?.timeEndsAt) return null;
+  return Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 10));
+}
+
+function getFourwayLocalSelection(trackKey, round) {
+  if (fourwayLocalSelection.trackKey === trackKey && fourwayLocalSelection.round === round) {
+    return fourwayLocalSelection.selected;
+  }
+  return [];
+}
+
+function setFourwayLocalSelection(trackKey, round, selected) {
+  fourwayLocalSelection = {
+    trackKey,
+    round,
+    selected: [...new Set(selected)].sort((a, b) => a - b),
+  };
+}
+
+function clearFourwayLocalSelection() {
+  fourwayLocalSelection = { trackKey: "", round: -1, selected: [] };
+}
+
+function fourwayTrackLabel(track, participants, settings, assignments) {
+  const parsed = parseCoopScoreKey(track);
+  if (parsed) return escapeHtml(getCoopKeyDisplayName(track, participants));
+  if (TEAM_COLORS.includes(track)) {
+    const rep = participants.find((p) => getTeamTrackKey(p.id, settings, assignments) === track) || null;
+    return `Team ${track}` + (rep ? ` <small>(${escapeHtml(getPlayerName(rep))})</small>` : "");
+  }
+  const p = participants.find((pp) => pp.id === track) || null;
+  return escapeHtml(p ? getPlayerName(p) : track);
 }
 
 function normalizeRoadkillPoints(value, fallback) {
@@ -2137,6 +2370,15 @@ function updateTimerDisplays() {
     const ddUrgent = ddCs !== null && ddCs !== undefined && Number.isFinite(ddCs) && ddCs <= 500 && ddCs > 0;
     patchTimer("[data-disordat-time-left]", ddText, ddUrgent);
   }
+  if (isFourwayMode()) {
+    const fw = getFourway();
+    if (fw.active && fw.phase === "playing" && fw.mode === "timed") {
+      const fwCs = getFourwayTimeLeftCs(fw);
+      const fwText = fwCs === null ? getSnark("player.fourway.noTimerLabel", "No timer") : `${formatSeconds(fwCs)}s`;
+      const fwUrgent = fwCs !== null && Number.isFinite(fwCs) && fwCs <= 500 && fwCs > 0;
+      patchTimer("[data-fourway-time-left]", fwText, fwUrgent);
+    }
+  }
   if (isFibbageMode()) {
     const fb = getFibbage();
     if (fb.phase === "lying") {
@@ -2245,6 +2487,7 @@ showScoresToPlayers: settings.showScoresToPlayers,
       teamScoringMode: settings.teamScoringMode,
       coopertitionEnabled: settings.coopertitionEnabled,
       coopAllowEdit: settings.coopAllowEdit,
+      allianceScoringFairnessEnabled: settings.allianceScoringFairnessEnabled,
       disabledCoopSlots: settings.disabledCoopSlots,
       bingoAlternateViewers: settings.bingoAlternateViewers,
       bingoLessRandom: settings.bingoLessRandom,
@@ -2362,10 +2605,14 @@ showScoresToPlayers: settings.showScoresToPlayers,
         phase: fw.phase,
         mode: fw.mode,
         currentRound: fw.currentRound,
+        roundRevealed: fw.roundRevealed,
+        trackKeys: fw.trackKeys,
         fixedOptions: fw.fixedOptions,
         rounds: fw.rounds,
         responses: fw.responses,
         pointsEarned: fw.pointsEarned,
+        correctPoints: fw.correctPoints,
+        penaltyPoints: fw.penaltyPoints,
         timeEndsAt: fw.timeEndsAt,
       };
     })(),
@@ -4652,52 +4899,32 @@ function handleRoadkillBuzz(player, payload) {
 // =============================================================================
 // Dis or Dat — host-only game logic (no cycling, static questions)
 // =============================================================================
-// All live response tracks (coop-aware: one per slot; shared-team blocked in
-// coop so tracks are always per-slot there).
+// All live response tracks. Quirk mode plays one unit per device, so coop
+// tracks are device ids here (shared-team is forced off in coop).
 function getDisOrDatTracks(settings = getSettings(), assignments = getTeamAssignments(), participants = null) {
   const controllerId = getControllerId();
   const producerIds = getSafeState("producerIds", []);
   const list = (participants || currentParticipants()).filter((p) => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
-  if (!isCoopMode(settings)) {
-    return [...new Set(list.map((p) => getTeamTrackKey(p.id, settings, assignments)).filter(Boolean))];
-  }
-  const tracks = [];
-  list.forEach((p) => {
-    const count = getCoopSlotCount(p.id);
-    for (let slot = 0; slot < count; slot++) {
-      if (!isCoopSlotMuted(settings, p.id, slot)) tracks.push(getCoopScoreKey(p.id, slot));
-    }
-  });
-  return tracks;
+  return [...new Set(list.map((p) => getTeamTrackKey(p.id, settings, assignments)).filter(Boolean))];
 }
 
-// Four-Way tracks (same logic as DisOrDat — per-slot in coop, per-team/player otherwise)
+// Four-Way tracks (same logic as DisOrDat — one unit per device in quirk).
 function getFourwayTracks(settings = getSettings(), assignments = getTeamAssignments(), participants = null) {
   const controllerId = getControllerId();
   const producerIds = getSafeState("producerIds", []);
   const list = (participants || currentParticipants()).filter((p) => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
-  if (!isCoopMode(settings)) {
-    return [...new Set(list.map((p) => getTeamTrackKey(p.id, settings, assignments)).filter(Boolean))];
-  }
-  const tracks = [];
-  list.forEach((p) => {
-    const count = getCoopSlotCount(p.id);
-    for (let slot = 0; slot < count; slot++) {
-      if (!isCoopSlotMuted(settings, p.id, slot)) tracks.push(getCoopScoreKey(p.id, slot));
-    }
-  });
-  return tracks;
+  return [...new Set(list.map((p) => getTeamTrackKey(p.id, settings, assignments)).filter(Boolean))];
 }
 
-// Lowest-scoring live individual (coop key) for timed one-play auto-pick.
-// Ties break by earliest-joined device, lowest slot.
+// Lowest-scoring live device for timed one-play auto-pick (quirk scores live
+// on the group's slots, so compare group totals).
 function getDisOrDatLowestCoopKey(settings = getSettings()) {
   const scores = getScores();
   const tracks = getDisOrDatTracks(settings);
   let best = null;
   let bestScore = Infinity;
   tracks.forEach((key) => {
-    const s = Number(scores[key] || 0);
+    const s = getCoopGroupTotal(key, scores);
     if (s < bestScore) {
       bestScore = s;
       best = key;
@@ -4719,11 +4946,6 @@ function getCoopKeyDisplayName(key, participants = currentParticipants()) {
 
 function startDisOrDat(mode, playerId) {
   if (!isHost()) return;
-  if (isCoopMode()) {
-    setBuzzNotice("Dis or Dat is off limits in coopertition mode. Switch modes from buzzer mode with coop off.");
-    render();
-    return;
-  }
   const dd = getDisOrDat();
   if (dd.answers.some(a => a !== "dis" && a !== "dat" && a !== "both")) return;
   const coopActive = isCoopMode();
@@ -4755,7 +4977,6 @@ function handleDisOrDatAnswer(player, payload) {
   if (!dd.active || dd.phase !== "playing") {
     return { ok: false, reason: getSnark("player.disdat.notActive", "Dis or Dat isn't active.") };
   }
-  if (isCoopMode()) return { ok: false, reason: getSnark("player.disdat.coopBlocked", "Dis or Dat is off limits in coopertition mode.") };
   const q = Number(payload?.q);
   const answer = payload?.answer;
   if (!Number.isInteger(q) || q < 0 || q >= DIS_OR_DAT_QUESTION_COUNT) {
@@ -4767,46 +4988,20 @@ function handleDisOrDatAnswer(player, payload) {
   const settings = getSettings();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
   const coopActive = isCoopMode(settings);
-  let trackKey = getTeamTrackKey(player.id, settings, assignments);
-  if (coopActive) {
-    const count = getCoopSlotCount(player.id);
-    let slot = 0;
-    if (count > 1) {
-      slot = Number(payload?.coopSlot);
-      if (!Number.isInteger(slot) || slot < 0 || slot >= count) {
-        return { ok: false, reason: getSnark("player.coop.unknownSlot", "Unknown player slot for this device.") };
-      }
-      if (isCoopSlotFrozen(player.id, slot) || isCoopSlotMuted(settings, player.id, slot)) {
-        return { ok: false, reason: getSnark("player.coop.slotCannotBuzz", "That player cannot buzz right now.") };
-      }
-    }
-    trackKey = getCoopScoreKey(player.id, slot);
-  }
+  const quirk = isQuirkMode(settings);
+  const trackKey = getTeamTrackKey(player.id, settings, assignments);
   const isSharedTeam = !coopActive && trackKey !== player.id;
-  if (settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
+  if (!quirk && settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
     return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
   }
   if (dd.mode === "onePlayTimed") {
-    if (coopActive) {
-      if (trackKey !== dd.activeCoopKey) {
-        return { ok: false, reason: getSnark("player.disdat.notActivePlayer", "You're not the active player.") };
-      }
-    } else {
-      const activeTrackKey = isSharedTeam ? getTeamTrackKey(dd.activePlayerId, settings, assignments) : dd.activePlayerId;
-      if (player.id !== dd.activePlayerId && trackKey !== activeTrackKey) {
-        return { ok: false, reason: getSnark("player.disdat.notActivePlayer", "You're not the active player.") };
-      }
+    const activeTrackKey = isSharedTeam ? getTeamTrackKey(dd.activePlayerId, settings, assignments) : dd.activePlayerId;
+    if (player.id !== dd.activePlayerId && trackKey !== activeTrackKey) {
+      return { ok: false, reason: getSnark("player.disdat.notActivePlayer", "You're not the active player.") };
     }
   }
   if (dd.mode === "allPlayHostPaced" && q !== dd.currentQuestion) {
     return { ok: false, reason: getSnark("player.disdat.notLiveYet", "That question isn't live yet.") };
-  }
-  // Coop host-paced is buzz-and-select: a slot must claim the question first.
-  if (coopActive && dd.mode === "allPlayHostPaced") {
-    const claims = dd.claims || {};
-    if (claims[q] !== trackKey) {
-      return { ok: false, reason: getSnark("player.disdat.claimFirst", "Buzz in to claim this question first.") };
-    }
   }
   if (dd.timeEndsAt && now() >= dd.timeEndsAt) {
     return { ok: false, reason: getSnark("player.outcome.timeUp", "Time's up.") };
@@ -4878,44 +5073,10 @@ function handleDisOrDatAnswer(player, payload) {
 
 // Coop host-paced buzz-and-select: a slot buzzes in to claim the live
 // question, then only that slot's answers are accepted for it.
-function handleDisOrDatClaim(player, payload) {
-  const dd = getDisOrDat();
-  if (!dd.active || dd.phase !== "playing" || dd.mode !== "allPlayHostPaced") {
-    return { ok: false, reason: getSnark("player.disdat.notActive", "Dis or Dat isn't active.") };
-  }
-  if (isCoopMode()) return { ok: false, reason: getSnark("player.disdat.coopBlocked", "Dis or Dat is off limits in coopertition mode.") };
-  const settings = getSettings();
-  if (!isCoopMode(settings)) {
-    return { ok: false, reason: getSnark("player.disdat.noClaimNeeded", "Just answer — no claim needed.") };
-  }
-  const q = Number(payload?.q);
-  if (!Number.isInteger(q) || q !== dd.currentQuestion) {
-    return { ok: false, reason: getSnark("player.disdat.notLiveYet", "That question isn't live yet.") };
-  }
-  if (dd.timeEndsAt && now() >= dd.timeEndsAt) {
-    return { ok: false, reason: getSnark("player.outcome.timeUp", "Time's up.") };
-  }
-  const count = getCoopSlotCount(player.id);
-  let slot = 0;
-  if (count > 1) {
-    slot = Number(payload?.coopSlot);
-    if (!Number.isInteger(slot) || slot < 0 || slot >= count) {
-      return { ok: false, reason: getSnark("player.coop.unknownSlot", "Unknown player slot for this device.") };
-    }
-    if (isCoopSlotFrozen(player.id, slot) || isCoopSlotMuted(settings, player.id, slot)) {
-      return { ok: false, reason: getSnark("player.coop.slotCannotBuzz", "That player cannot buzz right now.") };
-    }
-  }
-  const key = getCoopScoreKey(player.id, slot);
-  const claims = { ...(dd.claims || {}) };
-  if (claims[q] && claims[q] !== key) {
-    return { ok: false, reason: getSnark("player.disdat.alreadyClaimed", "That question is already claimed.") };
-  }
-  claims[q] = key;
-  setState("disordat", { ...dd, claims }, true);
-  render();
-  const name = getCoopSlotName(player.id, slot, getPlayerName(player));
-  return { ok: true, message: getSnark("player.disdat.claimed", `${name} claimed question ${q + 1}.`, { player: name, q: q + 1 }) };
+// Question claims belonged to the old per-slot coop model. Quirk mode plays
+// one unit per device, so there is nothing to claim — just answer.
+function handleDisOrDatClaim() {
+  return { ok: false, reason: getSnark("player.disdat.noClaimNeeded", "Just answer — no claim needed.") };
 }
 
 function nextDisOrDatQuestion() {
@@ -5033,30 +5194,41 @@ function finalizeDisOrDat() {
       : participants.find((p) => getTeamTrackKey(p.id, settings, assignments) === track) || null;
     const teamColor = isTeamTrack ? track : (rep ? getPlayerTeamColor(rep.id, assignments) : null);
     const scoreKey = parsedTrack ? track : (rep ? getScoreKeyForPlayer(rep.id, settings, assignments) : track);
-    scores[scoreKey] = Number(scores[scoreKey] || 0) + total;
     const missedText = missingCount > 0 ? `, ${missingCount} missed (-${penalty})` : "";
     const trackDisplayName = parsedTrack ? getCoopKeyDisplayName(track, participants) : (rep ? getPlayerName(rep) : track);
-    log.push({
-      id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
-      type: "disordat",
-      ts: now(),
-      roundId: currentRoundId(),
-      playerId: rep?.id || track,
-      playerName: trackDisplayName,
-      teamColor,
-      scoreKey,
-      coopKey: parsedTrack ? track : null,
-      scoreTarget: scoreKey.startsWith("team:") ? `Team ${teamColor}` : trackDisplayName,
-      option: null,
-      answerText: `Dis or Dat: ${correctCount}/${DIS_OR_DAT_QUESTION_COUNT} correct${missedText}${bonusEligible && bonus ? ` + ${bonus} bonus` : ""} = ${total}`,
-      timeLeftCs: 0,
-      scoringMode: "uniform",
-      jackMultiplier: settings.jackMultiplier,
-      uniformPoints: DIS_OR_DAT_CORRECT_POINTS,
-      basePoints: 0,
-      awardedDelta: total,
-      resolved: true,
-    });
+    const quirk = isQuirkMode(settings);
+    const deviceId = parsedTrack?.deviceId || rep?.id || track;
+    const shares = quirk
+      ? (total === 0
+        ? [{ key: getCoopScoreKey(deviceId, 0), delta: 0, name: trackDisplayName }]
+        : splitQuirkScore(deviceId, total, settings))
+      : [{ key: scoreKey, delta: total, name: trackDisplayName }];
+    for (const share of shares) {
+      const shareKey = share.key || scoreKey;
+      const shareName = quirk ? share.name : trackDisplayName;
+      scores[shareKey] = Number(scores[shareKey] || 0) + share.delta;
+      log.push({
+        id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
+        type: "disordat",
+        ts: now(),
+        roundId: currentRoundId(),
+        playerId: rep?.id || track,
+        playerName: shareName,
+        teamColor,
+        scoreKey: shareKey,
+        coopKey: quirk ? shareKey : (parsedTrack ? track : null),
+        scoreTarget: shareKey.startsWith("team:") ? `Team ${teamColor}` : shareName,
+        option: null,
+        answerText: `Dis or Dat: ${correctCount}/${DIS_OR_DAT_QUESTION_COUNT} correct${missedText}${bonusEligible && bonus ? ` + ${bonus} bonus` : ""} = ${total}`,
+        timeLeftCs: 0,
+        scoringMode: "uniform",
+        jackMultiplier: settings.jackMultiplier,
+        uniformPoints: DIS_OR_DAT_CORRECT_POINTS,
+        basePoints: 0,
+        awardedDelta: share.delta,
+        resolved: true,
+      });
+    }
   }
 
   setState("scores", scores, true);
@@ -5119,16 +5291,10 @@ function handleDisOrDatTick() {
 // =============================================================================
 function startFourway(mode, playerId) {
   if (!isHost()) return;
-  if (isCoopMode()) {
-    setBuzzNotice("4-Way is off limits in coopertition mode. Switch modes from buzzer mode with coop off.");
-    render();
-    return;
-  }
   const fw = getFourway();
   if (!fw.fixedOptions.length || !fw.rounds.length) return;
   const isTimed = mode === "timed";
-  const rawTimed = fw.timedSeconds ?? getSettings().timeOpen ?? 30;
-  const timedSeconds = Number(rawTimed);
+  const timedSeconds = normalizeFourwayTimedSeconds(fw.timedSeconds);
   const timedMs = isTimed && timedSeconds > 0 ? now() + timedSeconds * 1000 : null;
   const tracks = getFourwayTracks();
   const initialResponses = {};
@@ -5137,16 +5303,29 @@ function startFourway(mode, playerId) {
     initialResponses[t] = {};
     initialPoints[t] = 0;
   });
+  clearFourwayLocalSelection();
   setState("fourway", {
     ...fw,
     active: true,
     phase: "playing",
     mode,
     currentRound: 0,
+    roundRevealed: false,
+    trackKeys: tracks,
     responses: initialResponses,
     pointsEarned: initialPoints,
     timeEndsAt: timedMs,
+    timedSeconds,
   }, true);
+  render();
+}
+
+function setFourwayTimedSeconds(value) {
+  if (!isHost()) return;
+  const fw = getFourway();
+  if (fw.active) return;
+  const timedSeconds = normalizeFourwayTimedSeconds(value);
+  setState("fourway", { ...fw, timedSeconds }, true);
   render();
 }
 
@@ -5155,37 +5334,38 @@ function handleFourwayAnswer(player, payload) {
   if (!fw.active || fw.phase !== "playing") {
     return { ok: false, reason: getSnark("player.fourway.notActive", "4-Way isn't active.") };
   }
-  if (isCoopMode()) return { ok: false, reason: getSnark("player.fourway.coopBlocked", "4-Way is off limits in coopertition mode.") };
   const round = Number(payload?.round);
-  const selected = Array.isArray(payload?.selected) ? payload.selected : [];
+  const selected = Array.isArray(payload?.selected)
+    ? [...new Set(payload.selected.map(Number))].sort((a, b) => a - b)
+    : [];
   if (!Number.isInteger(round) || round < 0 || round >= fw.rounds.length) {
     return { ok: false, reason: getSnark("player.fourway.badRound", "Bad round.") };
   }
   if (selected.some(s => !Number.isInteger(s) || s < 0 || s >= 4)) {
     return { ok: false, reason: getSnark("player.fourway.badSelection", "Bad selection.") };
   }
+  if (!selected.length) {
+    return { ok: false, reason: getSnark("player.fourway.pickAtLeastOne", "Pick at least one option.") };
+  }
   const settings = getSettings();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
-  let trackKey = getTeamTrackKey(player.id, settings, assignments);
-  if (isCoopMode(settings)) {
-    const count = getCoopSlotCount(player.id);
-    let slot = 0;
-    if (count > 1) {
-      slot = Number(payload?.coopSlot);
-      if (!Number.isInteger(slot) || slot < 0 || slot >= count) {
-        return { ok: false, reason: getSnark("player.coop.unknownSlot", "Unknown player slot for this device.") };
-      }
-      if (isCoopSlotFrozen(player.id, slot) || isCoopSlotMuted(settings, player.id, slot)) {
-        return { ok: false, reason: getSnark("player.coop.slotCannotBuzz", "That player cannot buzz right now.") };
-      }
-    }
-    trackKey = getCoopScoreKey(player.id, slot);
-  }
-  if (settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
+  const trackKey = getTeamTrackKey(player.id, settings, assignments);
+  if (!isQuirkMode(settings) && settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
     return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
   }
-  if (fw.mode === "hostPaced" && round !== fw.currentRound) {
-    return { ok: false, reason: getSnark("player.fourway.notLiveYet", "That round isn't live yet.") };
+  if (fw.mode === "hostPaced") {
+    if (fw.roundRevealed) {
+      return { ok: false, reason: getSnark("player.fourway.roundRevealed", "This round is already revealed.") };
+    }
+    if (round !== fw.currentRound) {
+      return { ok: false, reason: getSnark("player.fourway.notLiveYet", "That round isn't live yet.") };
+    }
+  } else {
+    // Timed mode is self-paced: each track answers its own rounds in order.
+    const currentTrackRound = getFourwayTrackRound(fw, trackKey);
+    if (round !== currentTrackRound) {
+      return { ok: false, reason: getSnark("player.fourway.answerCurrentFirst", "Answer the current round first.") };
+    }
   }
   if (fw.timeEndsAt && now() >= fw.timeEndsAt) {
     return { ok: false, reason: getSnark("player.outcome.timeUp", "Time's up.") };
@@ -5194,25 +5374,17 @@ function handleFourwayAnswer(player, payload) {
   if (trackResponses[round] !== undefined) {
     return { ok: false, reason: getSnark("player.fourway.alreadyAnswered", "Already answered this round.") };
   }
-  const correctSet = new Set(fw.rounds[round].correct);
-  const selectedSet = new Set(selected);
-  let roundPoints = 0;
-  for (let i = 0; i < 4; i++) {
-    const isCorrect = correctSet.has(i);
-    const isSelected = selectedSet.has(i);
-    if (isCorrect && isSelected) roundPoints += FOURWAY_CORRECT_POINTS;
-    else if (!isCorrect && isSelected) roundPoints -= FOURWAY_INCORRECT_PENALTY;
-    else if (isCorrect && !isSelected) roundPoints -= FOURWAY_INCORRECT_PENALTY;
-  }
+  const roundPoints = fourwayRoundPoints(fw.rounds[round], selected, fw.correctPoints, fw.penaltyPoints);
   const nextResponses = { ...fw.responses };
   nextResponses[trackKey] = { ...trackResponses, [round]: selected };
   const nextPoints = { ...fw.pointsEarned };
-  nextPoints[trackKey] = (nextPoints[trackKey] || 0) + roundPoints;
+  nextPoints[trackKey] = (Number(nextPoints[trackKey]) || 0) + roundPoints;
   setState("fourway", {
     ...fw,
     responses: nextResponses,
     pointsEarned: nextPoints,
   }, true);
+  clearFourwayLocalSelection();
   const controllerId = getControllerId();
   const producerIds = getSafeState("producerIds", []);
   const participants = currentParticipants().filter(p => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
@@ -5221,10 +5393,22 @@ function handleFourwayAnswer(player, payload) {
   if (isTimed && activeTracks.length > 0 && activeTracks.every(track =>
     Object.keys(nextResponses[track] || {}).length >= fw.rounds.length)) {
     finalizeFourway();
-    return { ok: true, message: getSnark("player.fourway.submitted", "Submitted!") };
+    return { ok: true, message: getSnark("player.fourway.submitted", "Submitted!"), roundPoints };
   }
+  const ptsLabel = `${roundPoints >= 0 ? "+" : ""}${roundPoints}`;
+  const message = isTimed
+    ? getSnark("player.fourway.roundScored", `Round submitted: ${ptsLabel} pts`, { points: ptsLabel })
+    : getSnark("player.fourway.submitted", "Submitted!");
   render();
-  return { ok: true, message: getSnark("player.fourway.submitted", "Submitted!") };
+  return { ok: true, message, roundPoints };
+}
+
+function revealFourwayRound() {
+  if (!isHost()) return;
+  const fw = getFourway();
+  if (!fw.active || fw.phase !== "playing" || fw.mode !== "hostPaced" || fw.roundRevealed) return;
+  setState("fourway", { ...fw, roundRevealed: true }, true);
+  render();
 }
 
 function nextFourwayQuestion() {
@@ -5236,7 +5420,7 @@ function nextFourwayQuestion() {
     finalizeFourway();
     return;
   }
-  setState("fourway", { ...fw, currentRound: nextRound }, true);
+  setState("fourway", { ...fw, currentRound: nextRound, roundRevealed: false }, true);
   render();
 }
 
@@ -5249,13 +5433,32 @@ function finalizeFourway() {
   const controllerId = getControllerId();
   const producerIds = getSafeState("producerIds", []);
   const participants = currentParticipants().filter(p => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
-  const tracks = getFourwayTracks(settings, assignments, participants);
+  const liveTracks = getFourwayTracks(settings, assignments, participants);
+  const startTracks = Array.isArray(fw.trackKeys) && fw.trackKeys.length ? fw.trackKeys : [];
+  const startSet = new Set(startTracks);
+  // Score every track that played: frozen-at-start tracks must answer every
+  // round (missing = penalties); late joiners only count the rounds they sent.
+  const tracks = [...new Set([...startTracks, ...liveTracks])];
+  const isTimed = fw.mode === "timed";
+  const lastRound = isTimed ? fw.rounds.length - 1 : Math.min(fw.currentRound, fw.rounds.length - 1);
   const scores = { ...getScores() };
   const log = getLog();
+  const finalPoints = {};
   for (const track of tracks) {
     const trackResponses = fw.responses[track] || {};
-    const points = fw.pointsEarned[track] || 0;
+    const wasPresent = startSet.size === 0 || startSet.has(track);
+    if (!wasPresent && Object.keys(trackResponses).length === 0) continue;
+    let points = 0;
+    for (let r = 0; r <= lastRound; r++) {
+      const sel = trackResponses[r];
+      if (sel === undefined) {
+        if (wasPresent) points += fourwayMissedRoundPoints(fw.rounds[r], fw.penaltyPoints);
+      } else {
+        points += fourwayRoundPoints(fw.rounds[r], sel, fw.correctPoints, fw.penaltyPoints);
+      }
+    }
     if (!Number.isFinite(points)) continue;
+    finalPoints[track] = points;
     const isTeamTrack = TEAM_COLORS.includes(track);
     const parsedTrack = parseCoopScoreKey(track);
     const rep = parsedTrack
@@ -5263,44 +5466,66 @@ function finalizeFourway() {
       : participants.find((p) => getTeamTrackKey(p.id, settings, assignments) === track) || null;
     const teamColor = isTeamTrack ? track : (rep ? getPlayerTeamColor(rep.id, assignments) : null);
     const scoreKey = parsedTrack ? track : (rep ? getScoreKeyForPlayer(rep.id, settings, assignments) : track);
-    scores[scoreKey] = Number(scores[scoreKey] || 0) + points;
     const trackDisplayName = parsedTrack ? getCoopKeyDisplayName(track, participants) : (rep ? getPlayerName(rep) : track);
-    log.push({
-      id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
-      type: "fourway",
-      ts: now(),
-      roundId: currentRoundId(),
-      playerId: rep?.id || track,
-      playerName: trackDisplayName,
-      teamColor,
-      scoreKey,
-      coopKey: parsedTrack ? track : null,
-      scoreTarget: scoreKey.startsWith("team:") ? `Team ${teamColor}` : trackDisplayName,
-      option: null,
-      answerText: `4-Way: ${points >= 0 ? "+" : ""}${points} pts`,
-      timeLeftCs: 0,
-      scoringMode: "uniform",
-      jackMultiplier: settings.jackMultiplier,
-      uniformPoints: FOURWAY_CORRECT_POINTS,
-      basePoints: 0,
-      awardedDelta: points,
-      resolved: true,
-    });
+    const quirk = isQuirkMode(settings);
+    const deviceId = parsedTrack?.deviceId || rep?.id || track;
+    const shares = quirk
+      ? (points === 0
+        ? [{ key: getCoopScoreKey(deviceId, 0), delta: 0, name: trackDisplayName }]
+        : splitQuirkScore(deviceId, points, settings))
+      : [{ key: scoreKey, delta: points, name: trackDisplayName }];
+    for (const share of shares) {
+      const shareKey = share.key || scoreKey;
+      const shareName = quirk ? share.name : trackDisplayName;
+      scores[shareKey] = Number(scores[shareKey] || 0) + share.delta;
+      log.push({
+        id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
+        type: "fourway",
+        ts: now(),
+        roundId: currentRoundId(),
+        playerId: rep?.id || track,
+        playerName: shareName,
+        teamColor,
+        scoreKey: shareKey,
+        coopKey: quirk ? shareKey : (parsedTrack ? track : null),
+        scoreTarget: shareKey.startsWith("team:") ? `Team ${teamColor}` : shareName,
+        option: null,
+        answerText: `4-Way: ${points >= 0 ? "+" : ""}${points} pts`,
+        timeLeftCs: 0,
+        scoringMode: "uniform",
+        jackMultiplier: settings.jackMultiplier,
+        uniformPoints: normalizeFourwayPoints(fw.correctPoints, FOURWAY_CORRECT_POINTS, 1),
+        basePoints: 0,
+        awardedDelta: share.delta,
+        resolved: true,
+      });
+    }
   }
+  clearFourwayLocalSelection();
   setState("scores", scores, true);
   setState("gameLog", log, true);
-  setState("fourway", { ...fw, phase: "results" }, true);
+  setState("fourway", {
+    ...fw,
+    pointsEarned: finalPoints,
+    phase: "results",
+    roundRevealed: true,
+    timeEndsAt: null,
+  }, true);
   render();
 }
 
 function resetFourway() {
   if (!isHost()) return;
   const fw = getFourway();
+  clearFourwayLocalSelection();
   setState("fourway", {
     ...fw,
     active: false,
     phase: "playing",
+    mode: null,
     currentRound: 0,
+    roundRevealed: false,
+    trackKeys: [],
     responses: {},
     pointsEarned: {},
     timeEndsAt: null,
@@ -5321,9 +5546,7 @@ function handleFourwayTick() {
   if (!fw.active || fw.phase !== "playing" || fw.mode !== "timed") return;
   if (fw.timeEndsAt && now() >= fw.timeEndsAt) {
     finalizeFourway();
-    return;
   }
-  render();
 }
 
 // =============================================================================
@@ -5377,7 +5600,8 @@ function getEligibleQuixortTracks(settings = getSettings(), assignments = getTea
   const producerIds = getSafeState("producerIds", []);
   const list = (participants || currentParticipants()).filter((p) => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
   if (list.length === 0) return [];
-  return [...new Set(list.filter((p) => !settings.teamModeEnabled || getPlayerTeamColor(p.id, assignments)).map((p) => getTeamTrackKey(p.id, settings, assignments)).filter(Boolean))];
+  // Coop plays one unit per device regardless of alliance assignment.
+  return [...new Set(list.filter((p) => isCoopMode(settings) || !settings.teamModeEnabled || getPlayerTeamColor(p.id, assignments)).map((p) => getTeamTrackKey(p.id, settings, assignments)).filter(Boolean))];
 }
 function shuffledQuixortDeck(itemCount, trashCount) {
   const deck = [];
@@ -5612,11 +5836,6 @@ function setQuixortBlockSec(sec) {
 function startQuixort() {
   if (!isHost()) return;
   if (!isQuixortMode()) return;
-  if (isCoopMode()) {
-    setBuzzNotice("Quixort is off limits in coopertition mode. Switch modes from buzzer mode with coop off.");
-    render();
-    return;
-  }
   const qx = getQuixort();
   const setupError = validateQuixortSetup(qx);
   if (setupError) {
@@ -5626,7 +5845,7 @@ function startQuixort() {
   }
   const settings = getSettings();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
-  if (isTeamSelectActive() || hasUnassignedTeamPlayers(settings, currentParticipants(), assignments)) {
+  if (!isCoopMode(settings) && (isTeamSelectActive() || hasUnassignedTeamPlayers(settings, currentParticipants(), assignments))) {
     setBuzzNotice("Assign all players to teams before starting Quixort.");
     render();
     return;
@@ -5687,7 +5906,6 @@ function handleQuixortPlace(player, payload) {
   if (!isQuixortMode() || !qx.active || qx.phase !== "playing") {
     return { ok: false, reason: getSnark("player.quixort.notActive", "Quixort isn't active.") };
   }
-  if (isCoopMode()) return { ok: false, reason: getSnark("player.quixort.coopBlocked", "Quixort is off limits in coopertition mode.") };
   const settings = getSettings();
   const participants = currentParticipants();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), participants, getControllerId());
@@ -5695,7 +5913,7 @@ function handleQuixortPlace(player, payload) {
   const producerIds = getSafeState("producerIds", []);
   if (Array.isArray(producerIds) && producerIds.includes(player.id)) return { ok: false, reason: getSnark("player.quixort.notPlayer", "Host cannot sort.") };
   const trackKey = getTeamTrackKey(player.id, settings, assignments);
-  if (settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
+  if (!isQuirkMode(settings) && settings.teamModeEnabled && !getPlayerTeamColor(player.id, assignments)) {
     return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
   }
   if (!Array.isArray(qx.expectedTracks) || !qx.expectedTracks.includes(trackKey)) {
@@ -5818,29 +6036,40 @@ function finalizeQuixort() {
       ? participants.find((p) => getTeamTrackKey(p.id, settings, assignments) === track) || null
       : participants.find((p) => p.id === track) || null;
     const scoreKey = rep ? getScoreKeyForPlayer(rep.id, settings, assignments) : (isTeamTrack ? getTeamScoreKey(track) : track);
-    scores[scoreKey] = Number(scores[scoreKey] || 0) + scored.total;
     const trackDisplayName = isTeamTrack ? `Team ${track}` : (rep ? getPlayerName(rep) : track);
     const voidedCount = Array.isArray(run.voided) ? run.voided.length : 0;
-    log.push({
-      id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
-      type: "quixort",
-      ts: now(),
-      roundId: currentRoundId(),
-      playerId: rep?.id || track,
-      playerName: trackDisplayName,
-      teamColor: isTeamTrack ? track : (rep ? getPlayerTeamColor(rep.id, assignments) : null),
-      scoreKey,
-      scoreTarget: scoreKey.startsWith("team:") ? `Team ${isTeamTrack ? track : getPlayerTeamColor(rep?.id, assignments)}` : trackDisplayName,
-      option: null,
-      answerText: formatQuixortLogText(scored, voidedCount, normalizeQuixortMultiplier(qx.multiplier)),
-      timeLeftCs: 0,
-      scoringMode: "uniform",
-      jackMultiplier: settings.jackMultiplier,
-      uniformPoints: QUIXORT_POINTS_EXACT,
-      basePoints: scored.base,
-      awardedDelta: scored.total,
-      resolved: true,
-    });
+    const quirk = isQuirkMode(settings);
+    const deviceId = rep?.id || track;
+    const shares = quirk
+      ? (scored.total === 0
+        ? [{ key: getCoopScoreKey(deviceId, 0), delta: 0, name: trackDisplayName }]
+        : splitQuirkScore(deviceId, scored.total, settings))
+      : [{ key: scoreKey, delta: scored.total, name: trackDisplayName }];
+    for (const share of shares) {
+      const shareKey = share.key || scoreKey;
+      const shareName = quirk ? share.name : trackDisplayName;
+      scores[shareKey] = Number(scores[shareKey] || 0) + share.delta;
+      log.push({
+        id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
+        type: "quixort",
+        ts: now(),
+        roundId: currentRoundId(),
+        playerId: rep?.id || track,
+        playerName: shareName,
+        teamColor: isTeamTrack ? track : (rep ? getPlayerTeamColor(rep.id, assignments) : null),
+        scoreKey: shareKey,
+        scoreTarget: shareKey.startsWith("team:") ? `Team ${isTeamTrack ? track : getPlayerTeamColor(rep?.id, assignments)}` : shareName,
+        option: null,
+        answerText: formatQuixortLogText(scored, voidedCount, normalizeQuixortMultiplier(qx.multiplier)),
+        timeLeftCs: 0,
+        scoringMode: "uniform",
+        jackMultiplier: settings.jackMultiplier,
+        uniformPoints: QUIXORT_POINTS_EXACT,
+        basePoints: scored.base,
+        awardedDelta: share.delta,
+        resolved: true,
+      });
+    }
   }
   setState("scores", scores, true);
   setState("gameLog", log, true);
@@ -5899,7 +6128,8 @@ function getEligibleFibbageTrackKeys() {
   const producerIds = getSafeState("producerIds", []);
   const players = currentParticipants().filter((p) => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
   if (players.length === 0) return [];
-  const tracks = [...new Set(players.filter((p) => !settings.teamModeEnabled || getPlayerTeamColor(p.id, assignments)).map((p) => getTeamTrackKey(p.id, settings, assignments)))];
+  // Coop plays one unit per device regardless of alliance assignment.
+  const tracks = [...new Set(players.filter((p) => isCoopMode(settings) || !settings.teamModeEnabled || getPlayerTeamColor(p.id, assignments)).map((p) => getTeamTrackKey(p.id, settings, assignments)))];
   return tracks;
 }
 function startFibbageLying() {
@@ -6096,31 +6326,43 @@ function finalizeFibbageScores() {
     else rep = participants.find((p) => p.id === trackKey) || null;
     const teamColor = isTeamTrack ? trackKey : (rep ? getPlayerTeamColor(rep.id, assignments) : null);
     const scoreKey = rep ? getScoreKeyForPlayer(rep.id, settings, assignments) : trackKey;
-    if (pts !== 0) scores[scoreKey] = Number(scores[scoreKey] || 0) + pts;
     const votedIdx = votes[trackKey];
     const votedChoice = Number.isInteger(Number(votedIdx)) && choices[Number(votedIdx)] ? choices[Number(votedIdx)].text : "—";
     const myLieEntry = choices.find((c) => c.authorKeys.includes(trackKey));
     const myLieText = myLieEntry ? myLieEntry.text : (fb.lies[trackKey] || ((fb.blocked||{})[trackKey] ? "[blocked]" : "—"));
-    log.push({
-      id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
-      type: "fibbage",
-      ts: now(),
-      roundId: currentRoundId(),
-      playerId: rep?.id || trackKey,
-      playerName: rep ? getPlayerName(rep) : trackKey,
-      teamColor,
-      scoreKey,
-      scoreTarget: scoreKey.startsWith("team:") ? `Team ${teamColor}` : (rep ? getPlayerName(rep) : trackKey),
-      option: null,
-      answerText: `Fibbage: lie "${myLieText}" voted "${votedChoice}"`,
-      timeLeftCs: 0,
-      scoringMode: "fibbage",
-      jackMultiplier: multiplier,
-      uniformPoints: FIBBAGE_FOOL_POINTS,
-      basePoints: pts,
-      awardedDelta: pts,
-      resolved: true,
-    });
+    const trackDisplayName = rep ? getPlayerName(rep) : trackKey;
+    const quirk = isQuirkMode(settings);
+    const deviceId = rep?.id || trackKey;
+    const shares = quirk
+      ? (pts === 0
+        ? [{ key: getCoopScoreKey(deviceId, 0), delta: 0, name: trackDisplayName }]
+        : splitQuirkScore(deviceId, pts, settings))
+      : [{ key: scoreKey, delta: pts, name: trackDisplayName }];
+    for (const share of shares) {
+      const shareKey = share.key || scoreKey;
+      const shareName = quirk ? share.name : trackDisplayName;
+      if (share.delta !== 0) scores[shareKey] = Number(scores[shareKey] || 0) + share.delta;
+      log.push({
+        id: `${now()}-${Math.random().toString(36).slice(2, 8)}`,
+        type: "fibbage",
+        ts: now(),
+        roundId: currentRoundId(),
+        playerId: rep?.id || trackKey,
+        playerName: shareName,
+        teamColor,
+        scoreKey: shareKey,
+        scoreTarget: shareKey.startsWith("team:") ? `Team ${teamColor}` : shareName,
+        option: null,
+        answerText: `Fibbage: lie "${myLieText}" voted "${votedChoice}"`,
+        timeLeftCs: 0,
+        scoringMode: "fibbage",
+        jackMultiplier: multiplier,
+        uniformPoints: FIBBAGE_FOOL_POINTS,
+        basePoints: pts,
+        awardedDelta: share.delta,
+        resolved: true,
+      });
+    }
   });
   setState("scores", scores, true);
   setState("gameLog", log, true);
@@ -6147,14 +6389,13 @@ function handleFibbageLie(senderPlayer, payload) {
   const fb = getFibbage();
   if (!isFibbageMode() || !fb.active || fb.phase !== "lying") return { ok: false, reason: getSnark("player.fibbage.notLying", "Not accepting lies right now.") };
   if (fb.timeEndsAt && now() >= fb.timeEndsAt) return { ok: false, reason: getSnark("player.fibbage.notLying", "Not accepting lies right now.") };
-  if (isCoopMode()) return { ok: false, reason: getSnark("player.fibbage.coopBlocked", "Fibbage is off limits in coopertition mode.") };
   const settings = getSettings();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
   const trackKey = getTeamTrackKey(senderPlayer.id, settings, assignments);
   if (senderPlayer.id === getControllerId()) return { ok: false, reason: getSnark("player.fibbage.notPlayer", "Host cannot lie.") };
   const producerIds = getSafeState("producerIds", []);
   if (Array.isArray(producerIds) && producerIds.includes(senderPlayer.id)) return { ok: false, reason: getSnark("player.fibbage.notPlayer", "Host cannot lie.") };
-  if (settings.teamModeEnabled && !getPlayerTeamColor(senderPlayer.id, assignments)) return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
+  if (!isQuirkMode(settings) && settings.teamModeEnabled && !getPlayerTeamColor(senderPlayer.id, assignments)) return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
   if (fb.lies[trackKey] !== undefined) return { ok: false, reason: getSnark("player.fibbage.alreadyLied", "You already submitted a lie.") };
   if (fb.blocked[trackKey]) return { ok: false, reason: getSnark("player.fibbage.blocked", "Your lie was blocked.") };
   const raw = String(payload?.lieText || "").trim();
@@ -6177,14 +6418,13 @@ function handleFibbageVote(senderPlayer, payload) {
   const fb = getFibbage();
   if (!isFibbageMode() || !fb.active || (fb.phase !== "voting" && fb.phase !== "voting_ready")) return { ok: false, reason: getSnark("player.fibbage.notVoting", "Not voting right now.") };
   if (fb.phase === "voting" && fb.voteEndsAt && now() >= fb.voteEndsAt) return { ok: false, reason: getSnark("player.fibbage.notVoting", "Not voting right now.") };
-  if (isCoopMode()) return { ok: false, reason: getSnark("player.fibbage.coopBlocked", "Fibbage is off limits in coopertition mode.") };
   const settings = getSettings();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
   const trackKey = getTeamTrackKey(senderPlayer.id, settings, assignments);
   if (senderPlayer.id === getControllerId()) return { ok: false, reason: getSnark("player.fibbage.notPlayer", "Host cannot vote.") };
   const producerIds = getSafeState("producerIds", []);
   if (Array.isArray(producerIds) && producerIds.includes(senderPlayer.id)) return { ok: false, reason: getSnark("player.fibbage.notPlayer", "Host cannot vote.") };
-  if (settings.teamModeEnabled && !getPlayerTeamColor(senderPlayer.id, assignments)) return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
+  if (!isQuirkMode(settings) && settings.teamModeEnabled && !getPlayerTeamColor(senderPlayer.id, assignments)) return { ok: false, reason: getSnark("player.buzzer.notAssignedToTeam", "Host has not assigned you to a team yet.") };
   if (fb.votes[trackKey] !== undefined) return { ok: false, reason: getSnark("player.fibbage.alreadyVoted", "You already voted.") };
   const idx = Number(payload?.choiceIdx);
   if (!Number.isInteger(idx) || idx < 0 || idx >= (fb.choices || []).length) return { ok: false, reason: getSnark("player.fibbage.badChoice", "Bad choice.") };
@@ -7041,20 +7281,8 @@ function setHostSetting(key, value) {
       render();
       return;
     }
-    if (key === "inputMode" && value === "fibbage") {
-      setBuzzNotice("Fibbage is off limits in coopertition mode. Switch modes from buzzer mode with coop off.");
-      render();
-      return;
-    }
-    if (key === "inputMode" && value === "disordat") {
-      setBuzzNotice("Dis or Dat is off limits in coopertition mode. Switch modes from buzzer mode with coop off.");
-      render();
-      return;
-    }
-    if (key === "inputMode" && value === "quixort") {
-      setBuzzNotice("Quixort is off limits in coopertition mode. Switch modes from buzzer mode with coop off.");
-      render();
-      return;
+    if (key === "inputMode" && QUIRK_MODE_KINDS.has(value)) {
+      setBuzzNotice("This question type does not have per-slot support, you are using quirk mode. Points are split evenly across each group.");
     }
   }
   if (key === "optionCount") {
@@ -7067,6 +7295,9 @@ function setHostSetting(key, value) {
       next.optionCount = Number(value) || settings.optionCount || 4;
       next.disabledOptions = normalizeDisabledOptions(settings.disabledOptions, next.optionCount);
       effectiveCount = next.optionCount;
+    }
+    if (next.optionCount !== 4) {
+      next.choiceLayout = "grid";
     }
     // Prune a multi-correct preset down to the new option range so hidden
     // options (e.g. 5/6 after a 6->4 shrink) can't linger as an unhittable preset.
@@ -8518,6 +8749,10 @@ function ensureHostInit() {
       },
       true,
     );
+  const s = getSettings();
+  if (s.optionCount !== 4) {
+    setState("settings", { ...s, choiceLayout: "grid" }, true);
+  }
   }
   // Episode attach (host prejoin): seed episode defaults once, then stash the
   // playlist host-local for the runner card. Consumed once — the 1s hostTick
@@ -8812,6 +9047,8 @@ function optionButtonLabel(option) {
     layout = getSettings().choiceLayout || "diamond";
   } catch {}
   if (layout !== "diamond") return String(option);
+  // When optionCount > 4, always show numeric labels (ABXY only makes sense for 4 options)
+  try { const oc = getSettings().optionCount; if (Number(oc) > 4) return String(option); } catch {}
   const labels = {
     1: "A",
     2: "B",
@@ -9090,7 +9327,7 @@ function renderCoopBingoBuzzRow(settings, mePlayer, bingo, activeViewer, canBuzz
   for (let slot = 0; slot < count; slot++) {
     const key = getCoopScoreKey(deviceId, slot);
     const name = getCoopSlotName(deviceId, slot);
-    const hint = getCoopKeyHint(slot, count);
+    const hint = getCoopKeyHint(slot, count, settings.optionCount);
     const collected = ((bingo.playerItems || {})[key] || []).length;
     const locked = lockout[deviceId] && lockout[deviceId] !== key;
     const scored = scoredList.includes(key);
@@ -9320,7 +9557,7 @@ function renderRoadkillCoopBuzzRow(settings, mePlayer, rk) {
   for (let slot = 0; slot < count; slot++) {
     const key = getCoopScoreKey(deviceId, slot);
     const name = getCoopSlotName(deviceId, slot);
-    const hint = getCoopKeyHint(slot, count);
+    const hint = getCoopKeyHint(slot, count, settings.optionCount);
     const muted = isCoopSlotMuted(settings, deviceId, slot) || isCoopSlotFrozen(deviceId, slot);
     const spent = Number(rk.guessed?.[key]) === Number(rk.wordSeq);
     const outcome = rk.outcome?.key === key ? rk.outcome : null;
@@ -9633,18 +9870,14 @@ function renderDisOrDatHostPanel(settings, players) {
 
 function renderDisOrDatPlayerPanel(settings, mePlayer) {
   const dd = getDisOrDat();
-  if (isCoopMode(settings)) {
-    return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.coopBlocked", "Dis or Dat is off limits in coopertition mode.")}</p></section>`;
-  }
   const isTimed = dd.mode === "onePlayTimed" || dd.mode === "allPlayTimed";
   const isOnePlay = dd.mode === "onePlayTimed";
+  const quirkNotice = isQuirkMode(settings)
+    ? `<p class="muted">${getSnark("shared.quirk.notice", "This question type does not have per-slot support, you are using quirk mode. Points are split evenly across your group.")}</p>`
+    : "";
 
   if (!dd.active) {
-    return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.waitingHost", "Waiting for the host to start...")}</p></section>`;
-  }
-
-  if (isCoopMode(settings) && !isControllerPlayer() && !isProducer()) {
-    return renderCoopDisOrDatPlayerPanel(settings, mePlayer, dd, isTimed, isOnePlay);
+    return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.waitingHost", "Waiting for the host to start...")}</p>${quirkNotice}</section>`;
   }
 
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
@@ -9657,10 +9890,10 @@ function renderDisOrDatPlayerPanel(settings, mePlayer) {
     const activeTrackKey = getTeamTrackKey(dd.activePlayerId, settings, assignments);
     if (trackKey !== activeTrackKey) {
       if (isSharedTeam && TEAM_COLORS.includes(activeTrackKey)) {
-        return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.watchTeam", `Team ${activeTrackKey} is playing this round. Sit back and watch!`, { team: activeTrackKey })}</p></section>`;
+        return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.watchTeam", `Team ${activeTrackKey} is playing this round. Sit back and watch!`, { team: activeTrackKey })}</p>${quirkNotice}</section>`;
       }
       const activePlayer = currentParticipants().find(p => p.id === dd.activePlayerId);
-      return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.watchPlayer", `${activePlayer ? escapeHtml(getPlayerName(activePlayer)) : "A player"} is playing this round. Sit back and watch!`, { player: activePlayer ? escapeHtml(getPlayerName(activePlayer)) : "A player" })}</p></section>`;
+      return `<section class="card player-card"><h2>Dis or Dat</h2><p class="muted">${getSnark("player.disdat.watchPlayer", `${activePlayer ? escapeHtml(getPlayerName(activePlayer)) : "A player"} is playing this round. Sit back and watch!`, { player: activePlayer ? escapeHtml(getPlayerName(activePlayer)) : "A player" })}</p>${quirkNotice}</section>`;
     }
   }
 
@@ -9736,135 +9969,11 @@ function renderDisOrDatPlayerPanel(settings, mePlayer) {
   return `
     <section class="card player-card disordat-player-card">
       <h2>Dis or Dat ${teamPill}</h2>
+      ${quirkNotice}
       <div class="disordat-labels"><span class="dis">${escapeHtml(dd.disLabel || "Dis")}</span> or <span class="dat">${escapeHtml(dd.datLabel || "Dat")}</span></div>
       ${body}
     </section>
   `;
-}
-
-// Coop Dis or Dat player panel. Timed one-play is answered by the picked slot
-// only; host-paced is buzz-and-select per slot; timed all-play gives every
-// slot its own diamond.
-function renderCoopDisOrDatPlayerPanel(settings, mePlayer, dd, isTimed, isOnePlay) {
-  const deviceId = mePlayer.id;
-  const count = getCoopSlotCount(deviceId);
-  const group = getCoopGroupName(deviceId, getPlayerName(mePlayer));
-  const head = `<h2>Dis or Dat — ${escapeHtml(group)}</h2>
-    <div class="disordat-labels"><span class="dis">${escapeHtml(dd.disLabel || "Dis")}</span> or <span class="dat">${escapeHtml(dd.datLabel || "Dat")}</span></div>`;
-
-  const diamondFor = (slot, q) => {
-    const key = getCoopScoreKey(deviceId, slot);
-    const myResponses = dd.responses[key] || [];
-    const bothShown = dd.answers.some((a) => a === "both");
-    const myAnswer = myResponses[q];
-    const answered = myAnswer === "dis" || myAnswer === "dat" || myAnswer === "both";
-    const isCorrect = answered && myAnswer === dd.answers[q];
-    // In host-paced mode, only show correct/incorrect if question has been revealed
-    const revealedQuestions = dd.revealedQuestions || [];
-    const isHostPaced = dd.mode === "allPlayHostPaced";
-    const showResult = !isHostPaced || revealedQuestions.includes(q);
-    const btn = (value, pos, label) => {
-      const chosen = myAnswer === value;
-      const resultCls = answered && showResult ? (isCorrect ? " is-correct" : " is-wrong") : "";
-      const chosenCls = chosen ? " is-chosen" : "";
-      return `<button type="button" class="disordat-answer-btn ${pos}${resultCls}${chosenCls}" data-disordat-answer data-q="${q}" data-answer="${value}" data-coop-slot="${slot}" ${answered ? "disabled" : ""}>${escapeHtml(label)}</button>`;
-    };
-    return `
-      <div class="abxy-diamond disordat-diamond">
-        ${btn("dis", "pos-x", dd.disLabel || "Dis")}
-        ${btn("dat", "pos-b", dd.datLabel || "Dat")}
-        ${bothShown ? btn("both", "pos-a", "Both") : ""}
-        <div class="diamond-center disordat-diamond-center">${answered && showResult ? (isCorrect ? "✓" : "✗") : `Q${q + 1}`}</div>
-      </div>`;
-  };
-
-  const resultsFor = (slot) => {
-    const key = getCoopScoreKey(deviceId, slot);
-    const myResponses = dd.responses[key] || [];
-    const correctCount = myResponses.filter((a, i) => a === dd.answers[i]).length;
-    const answered = myResponses.filter((a) => a === "dis" || a === "dat" || a === "both").length;
-    const missing = DIS_OR_DAT_QUESTION_COUNT - answered;
-    const points = dd.pointsEarned[key] || 0;
-    const bonus = dd.jackBonus[key] || 0;
-    const total = points - missing * DIS_OR_DAT_CORRECT_POINTS + bonus;
-    return `<div class="coop-slot"><div class="coop-slot-head"><strong>${escapeHtml(getCoopSlotName(deviceId, slot))}</strong></div>
-      <p class="muted">${correctCount}/${DIS_OR_DAT_QUESTION_COUNT} correct = <strong>${total}</strong> pts</p></div>`;
-  };
-
-  if (dd.phase === "results") {
-    const cols = [];
-    for (let slot = 0; slot < count; slot++) cols.push(resultsFor(slot));
-    return `<section class="card player-card disordat-player-card">${head}
-      <h3>${getSnark("player.disdat.resultsTitle", "Results")}</h3>
-      <div class="coop-buzz-row coop-buzz-${count}">${cols.join("")}</div>
-      <p class="muted">${getSnark("player.disdat.waitingHostContinue", "Waiting for the host to continue...")}</p></section>`;
-  }
-
-  if (isOnePlay) {
-    const myKeys = [];
-    for (let slot = 0; slot < count; slot++) myKeys.push(getCoopScoreKey(deviceId, slot));
-    if (!myKeys.includes(dd.activeCoopKey)) {
-      const activeLabel = dd.activeCoopKey ? escapeHtml(getCoopKeyDisplayName(dd.activeCoopKey)) : "A player";
-      return `<section class="card player-card">${head}<p class="muted">${getSnark("player.disdat.watchPlayer", `${activeLabel} is playing this round. Sit back and watch!`, { player: activeLabel })}</p></section>`;
-    }
-    const slot = parseCoopScoreKey(dd.activeCoopKey)?.slot ?? 0;
-    const key = getCoopScoreKey(deviceId, slot);
-    const myResponses = dd.responses[key] || [];
-    const answeredCount = myResponses.filter((a) => a === "dis" || a === "dat" || a === "both").length;
-    const answeredAll = answeredCount >= DIS_OR_DAT_QUESTION_COUNT;
-    const revealShowing = answeredCount > 0 && now() < disOrDatRevealUntil;
-    const currentQ = revealShowing ? answeredCount - 1 : Math.min(answeredCount, DIS_OR_DAT_QUESTION_COUNT - 1);
-    return `<section class="card player-card disordat-player-card">${head}
-      <p class="muted">${escapeHtml(getCoopSlotName(deviceId, slot))} is playing — <span data-disordat-time-left>${formatDisOrDatCs(dd)}</span> left</p>
-      <div class="disordat-diamond-wrap">${!answeredAll || revealShowing ? diamondFor(slot, currentQ) : ""}</div>
-      ${answeredAll && !revealShowing ? `<p class="disordat-done">${getSnark("player.disdat.allAnswered", "All answered! Wait for results.")}</p>` : ""}</section>`;
-  }
-
-  if (!isTimed) {
-    // Host-paced buzz-and-select.
-    const q = dd.currentQuestion;
-    const claims = dd.claims || {};
-    const myClaimSlot = (() => {
-      for (let slot = 0; slot < count; slot++) {
-        if (claims[q] === getCoopScoreKey(deviceId, slot)) return slot;
-      }
-      return null;
-    })();
-    if (myClaimSlot !== null) {
-      return `<section class="card player-card disordat-player-card">${head}
-        <p class="muted">${getSnark("player.disdat.questionHostPaced", `Question ${q + 1} of ${DIS_OR_DAT_QUESTION_COUNT}. The host advances when ready.`, { current: q + 1, total: DIS_OR_DAT_QUESTION_COUNT })}</p>
-        <p class="muted">${escapeHtml(getCoopSlotName(deviceId, myClaimSlot))} claimed Q${q + 1} — answer now.</p>
-        <div class="disordat-diamond-wrap">${diamondFor(myClaimSlot, q)}</div></section>`;
-    }
-    if (claims[q]) {
-      const claimLabel = escapeHtml(getCoopKeyDisplayName(claims[q]));
-      return `<section class="card player-card">${head}<p class="muted">${getSnark("player.disdat.claimedWait", `${claimLabel} claimed this question.`, { player: claimLabel })}</p></section>`;
-    }
-    const claimBtns = [];
-    for (let slot = 0; slot < count; slot++) {
-      if (isCoopSlotMuted(settings, deviceId, slot)) continue;
-      claimBtns.push(`<button type="button" class="bingo-buzz-btn" data-disordat-claim data-q="${q}" data-coop-slot="${slot}">${escapeHtml(getCoopSlotName(deviceId, slot))} <kbd>${getCoopKeyHint(slot, count)}</kbd></button>`);
-    }
-    return `<section class="card player-card disordat-player-card">${head}
-      <p class="muted">${getSnark("player.disdat.claimPrompt", "Question {current}: buzz in to claim it!", { current: q + 1 })}</p>
-      <div class="coop-buzz-row coop-buzz-${count}">${claimBtns.map((b) => `<div class="coop-slot">${b}</div>`).join("")}</div></section>`;
-  }
-
-  // Timed all-play: every slot answers its own track.
-  const cols = [];
-  for (let slot = 0; slot < count; slot++) {
-    const key = getCoopScoreKey(deviceId, slot);
-    const myResponses = dd.responses[key] || [];
-    const answeredCount = myResponses.filter((a) => a === "dis" || a === "dat" || a === "both").length;
-    const answeredAll = answeredCount >= DIS_OR_DAT_QUESTION_COUNT;
-    const revealShowing = answeredCount > 0 && now() < disOrDatRevealUntil;
-    const currentQ = revealShowing ? answeredCount - 1 : Math.min(answeredCount, DIS_OR_DAT_QUESTION_COUNT - 1);
-    cols.push(`<div class="coop-slot"><div class="coop-slot-head"><strong>${escapeHtml(getCoopSlotName(deviceId, slot))}</strong><kbd>${getCoopKeyHint(slot, count)}</kbd></div>
-      <div class="disordat-diamond-wrap">${!answeredAll || revealShowing ? diamondFor(slot, currentQ) : `<p class="disordat-done">${getSnark("player.disdat.allAnswered", "All answered! Wait for results.")}</p>`}</div></div>`);
-  }
-  return `<section class="card player-card disordat-player-card">${head}
-    <div class="disordat-timer">${getSnark("player.disdat.timeLeftLabel", "Time left")}: <strong data-disordat-time-left>${formatDisOrDatCs(dd)}</strong></div>
-    <div class="coop-buzz-row coop-buzz-${count}">${cols.join("")}</div></section>`;
 }
 
 function renderDisOrDatAudienceDisplay(settings, players) {
@@ -9946,11 +10055,11 @@ function renderDisOrDatAudienceDisplay(settings, players) {
 // =============================================================================
 function renderFourwayPlayerPanel(settings, mePlayer) {
   const fw = getFourway();
-  if (isCoopMode(settings)) {
-    return `<section class="card player-card"><h2>4-Way</h2><p class="muted">${getSnark("player.fourway.coopBlocked", "4-Way is off limits in coopertition mode.")}</p></section>`;
-  }
+  const quirkNotice = isQuirkMode(settings)
+    ? `<p class="muted">${getSnark("shared.quirk.notice", "This question type does not have per-slot support, you are using quirk mode. Points are split evenly across your group.")}</p>`
+    : "";
   if (!fw.active) {
-    return `<section class="card player-card"><h2>4-Way</h2><p class="muted">${getSnark("player.fourway.waitingHost", "Waiting for the host to start...")}</p></section>`;
+    return `<section class="card player-card"><h2>4-Way</h2><p class="muted">${getSnark("player.fourway.waitingHost", "Waiting for the host to start...")}</p>${quirkNotice}</section>`;
   }
 
   const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
@@ -9958,79 +10067,147 @@ function renderFourwayPlayerPanel(settings, mePlayer) {
   const trackKey = getTeamTrackKey(mePlayer.id, settings, assignments);
   const myTeamColor = getPlayerTeamColor(mePlayer.id, assignments);
   const teamPill = isSharedTeam && myTeamColor ? `<span class="team-pill team-${myTeamColor}">${myTeamColor}</span>` : "";
-
-  const roundData = fw.rounds[fw.currentRound];
-  const fixedOptions = fw.fixedOptions;
-  const rotatingOption = roundData?.rotatingOption || "";
-  const options = [...fixedOptions, rotatingOption];
-
+  const isTimed = fw.mode === "timed";
   const myResponses = fw.responses[trackKey] || {};
-  const mySelection = myResponses[fw.currentRound] || [];
-  const answered = Array.isArray(mySelection) && mySelection.length > 0;
-
-  const renderOption = (i, label) => {
-    const chosen = mySelection.includes(i);
-    const isCorrect = roundData?.correct?.includes(i);
-    const resultCls = fw.phase === "results" && answered ? (isCorrect ? " is-correct" : " is-wrong") : "";
-    const chosenCls = chosen ? " is-chosen" : "";
-    const disabled = answered || fw.phase === "results" ? "disabled" : "";
-    return `<input type="checkbox" class="fourway-option-checkbox ${resultCls}${chosenCls}" data-fourway-answer data-option="${i}" ${disabled} ${chosen ? "checked" : ""}>${escapeHtml(label)}`;
-  };
-
-  const timerHtml = fw.mode === "timed" && fw.phase === "playing"
-    ? `<div class="fourway-timer">${getSnark("player.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left>${fw.timeEndsAt ? formatSeconds(Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 1000))) : getSnark("player.fourway.noTimerLabel", "No timer")}</strong></div>`
+  const optionsFor = (roundData) => [...fw.fixedOptions, roundData?.rotatingOption || ""];
+  const timerHtml = isTimed && fw.phase === "playing"
+    ? `<div class="fourway-timer">${getSnark("player.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left>${(() => {
+      const cs = getFourwayTimeLeftCs(fw);
+      return cs === null ? getSnark("player.fourway.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`;
+    })()}</strong></div>`
     : "";
 
-  let body;
+  const renderOptions = (roundIndex, roundData, selected, { reveal = false, disabled = false } = {}) => {
+    const opts = optionsFor(roundData);
+    const correct = new Set(roundData?.correct || []);
+    return opts.map((label, i) => {
+      const chosen = selected.includes(i);
+      const isCorrect = correct.has(i);
+      let cls = "fourway-option-toggle";
+      if (chosen) cls += " is-chosen";
+      if (reveal) {
+        if (isCorrect && chosen) cls += " is-correct";
+        else if (isCorrect) cls += " is-missed";
+        else if (chosen) cls += " is-wrong";
+      }
+      const dis = disabled ? " disabled" : "";
+      return `<button type="button" class="${cls}" data-fourway-answer data-option="${i}" data-round="${roundIndex}"${dis}>${escapeHtml(label)}</button>`;
+    }).join("");
+  };
+
   if (fw.phase === "results") {
-    const trackPoints = fw.pointsEarned[trackKey] || 0;
-    const roundCorrect = roundData?.correct || [];
-    body = `
-      <div class="fourway-results">
-        <h3>${getSnark("player.fourway.resultsTitle", "Results")}</h3>
-        <p class="muted">${getSnark("player.fourway.roundComplete", "Round {current} of {total} complete", { current: fw.currentRound + 1, total: fw.rounds.length })}</p>
-        <div class="fourway-options-result">
-          ${options.map((opt, i) => {
-            const isCorrect = roundCorrect.includes(i);
-            const wasChosen = mySelection.includes(i);
-            const cls = isCorrect ? (wasChosen ? "correct-chosen" : "correct-missed") : (wasChosen ? "wrong-chosen" : "");
-            return `<div class="fourway-result-item ${cls}">${escapeHtml(opt)} ${isCorrect ? "✓" : wasChosen ? "✗" : ""}</div>`;
-          }).join("")}
+    const lastRound = isTimed ? fw.rounds.length - 1 : Math.min(fw.currentRound, fw.rounds.length - 1);
+    const total = Number(fw.pointsEarned[trackKey] || 0);
+    const rows = [];
+    for (let r = 0; r <= lastRound; r++) {
+      const roundData = fw.rounds[r] || {};
+      const sel = myResponses[r];
+      const rp = sel === undefined ? (isTimed ? fourwayMissedRoundPoints(roundData, fw.penaltyPoints) : 0) : fourwayRoundPoints(roundData, sel, fw.correctPoints, fw.penaltyPoints);
+      const opts = optionsFor(roundData);
+      const correct = new Set(roundData?.correct || []);
+      const chips = opts.map((label, i) => {
+        const chosen = (sel || []).includes(i);
+        const isCorrect = correct.has(i);
+        let cls = "fourway-result-chip";
+        if (isCorrect && chosen) cls += " correct-chosen";
+        else if (isCorrect) cls += " correct-missed";
+        else if (chosen) cls += " wrong-chosen";
+        const mark = isCorrect ? "✓" : chosen ? "✗" : "";
+        return `<span class="${cls}">${escapeHtml(label)}${mark ? ` <span class="fourway-result-mark">${mark}</span>` : ""}</span>`;
+      }).join("");
+      rows.push(`
+        <li class="fourway-result-round">
+          <div class="fourway-result-head"><strong>Round ${r + 1}</strong><span class="muted">${escapeHtml(roundData?.category || "")}</span><span class="fourway-result-delta ${rp >= 0 ? "is-pos" : "is-neg"}">${rp >= 0 ? "+" : ""}${rp}</span></div>
+          <div class="fourway-result-chips">${chips}</div>
+        </li>`);
+    }
+    return `
+      <section class="card player-card fourway-player-card">
+        <h2>4-Way ${teamPill}</h2>
+        ${quirkNotice}
+        <div class="fourway-results">
+          <h3>${getSnark("player.fourway.resultsTitle", "Results")}</h3>
+          <p class="fourway-total">${getSnark("player.fourway.totalLabel", "Total")}: <strong>${total}</strong> pts</p>
+          <ul class="fourway-result-list">${rows.join("") || `<li class='muted'>No rounds played.</li>`}</ul>
+          <p class="muted">${getSnark("player.fourway.waitingHostContinue", "Waiting for the host to continue...")}</p>
         </div>
-        <p>Round points: <strong>${fw.pointsEarned[trackKey] - (Object.values(fw.responses[trackKey] || {}).reduce((sum, sel, idx) => {
-          if (idx >= fw.currentRound) return sum;
-          const roundCorrectSet = new Set(fw.rounds[idx].correct);
-          let rp = 0;
-          for (let i = 0; i < 4; i++) {
-            const isCorrect = roundCorrectSet.has(i);
-            const isSelected = (sel || []).includes(i);
-            if (isCorrect && isSelected) rp += FOURWAY_CORRECT_POINTS;
-            else if (!isCorrect && isSelected) rp -= FOURWAY_INCORRECT_PENALTY;
-            else if (isCorrect && !isSelected) rp -= FOURWAY_INCORRECT_PENALTY;
-          }
-          return sum + rp;
-        }, 0)) || 0}</strong> | Total: <strong>${trackPoints}</strong> pts</p>
-        <p class="muted">${getSnark("player.fourway.waitingHostContinue", "Waiting for the host to continue...")}</p>
-      </div>
-    `;
-  } else {
-    body = `
-      ${timerHtml}
-      <p class="muted">${getSnark("player.fourway.roundPrompt", "Round {current} of {total}: {category}", { current: fw.currentRound + 1, total: fw.rounds.length, category: escapeHtml(roundData?.category || "") })}</p>
-      <div class="fourway-options">
-        ${options.map((opt, i) => renderOption(i, opt)).join("")}
-      </div>
-      ${answered && fw.mode === "timed" ? `<p class="fourway-done">${getSnark("player.fourway.submittedWaiting", "Submitted! Waiting for other players...")}</p>` : ""}
-      ${!answered ? `<button type="button" class="primary-action fourway-submit" data-fourway-submit>${getSnark("player.fourway.submitButton", "Submit")}</button>` : ""}
-    `;
+      </section>`;
   }
 
+  const head = `<h2>4-Way ${teamPill}</h2>${quirkNotice}${timerHtml}`;
+
+  if (isTimed) {
+    const playerRound = getFourwayTrackRound(fw, trackKey);
+    const scoredSoFar = Number(fw.pointsEarned[trackKey] || 0);
+    if (playerRound >= fw.rounds.length) {
+      return `
+        <section class="card player-card fourway-player-card">
+          ${head}
+          <div class="fourway-done-block">
+            <p class="fourway-done">${getSnark("player.fourway.allRoundsDone", "All rounds submitted!")}</p>
+            <p class="muted">${getSnark("player.fourway.waitingResults", "Waiting for the timer or the other players to finish...")}</p>
+            <p>${getSnark("player.fourway.scoreSoFar", "Score so far")}: <strong>${scoredSoFar}</strong> pts</p>
+          </div>
+        </section>`;
+    }
+    const roundData = fw.rounds[playerRound] || {};
+    const localSel = getFourwayLocalSelection(trackKey, playerRound);
+    let lastResult = "";
+    if (playerRound > 0 && myResponses[playerRound - 1] !== undefined) {
+      const prev = fw.rounds[playerRound - 1];
+      const prevPts = fourwayRoundPoints(prev, myResponses[playerRound - 1], fw.correctPoints, fw.penaltyPoints);
+      lastResult = `<p class="fourway-last-result">${getSnark("player.fourway.lastRound", "Last round")}: <strong>${prevPts >= 0 ? "+" : ""}${prevPts}</strong> pts</p>`;
+    }
+    return `
+      <section class="card player-card fourway-player-card">
+        ${head}
+        <p class="fourway-progress">${getSnark("player.fourway.roundPrompt", "Round {current} of {total}: {category}", { current: playerRound + 1, total: fw.rounds.length, category: roundData?.category || "" })}</p>
+        <div class="fourway-options">
+          ${renderOptions(playerRound, roundData, localSel)}
+        </div>
+        ${lastResult}
+        <button type="button" class="primary-action fourway-submit" data-fourway-submit data-round="${playerRound}" ${localSel.length ? "" : "disabled"}>${getSnark("player.fourway.submitButton", "Submit")}</button>
+        ${localSel.length ? "" : `<p class="setting-helper">${getSnark("player.fourway.pickAtLeastOne", "Pick at least one option.")}</p>`}
+      </section>`;
+  }
+
+  // Host-paced: one shared round at a time.
+  const roundData = fw.rounds[fw.currentRound] || {};
+  const sel = myResponses[fw.currentRound];
+  const answered = sel !== undefined;
+  const revealed = Boolean(fw.roundRevealed);
+  const progress = getSnark("player.fourway.roundPrompt", "Round {current} of {total}: {category}", { current: fw.currentRound + 1, total: fw.rounds.length, category: roundData?.category || "" });
+
+  if (answered || revealed) {
+    const roundPts = answered ? fourwayRoundPoints(roundData, sel, fw.correctPoints, fw.penaltyPoints) : fourwayMissedRoundPoints(roundData, fw.penaltyPoints);
+    const status = answered
+      ? `<p class="fourway-done">${revealed
+        ? `${getSnark("player.fourway.roundScore", "Round score")}: <strong>${roundPts >= 0 ? "+" : ""}${roundPts}</strong> pts`
+        : getSnark("player.fourway.submittedWaitingReveal", "Submitted! Waiting for the host to reveal the round...")}</p>`
+      : `<p class="fourway-done is-missed">${getSnark("player.fourway.didNotAnswer", "You didn't answer this round.")}</p>`;
+    return `
+      <section class="card player-card fourway-player-card">
+        ${head}
+        <p class="fourway-progress">${progress}</p>
+        <div class="fourway-options">
+          ${renderOptions(fw.currentRound, roundData, sel || [], { reveal: revealed, disabled: true })}
+        </div>
+        ${status}
+        ${revealed ? `<p class="muted">${getSnark("player.fourway.waitingHostContinue", "Waiting for the host to continue...")}</p>` : ""}
+      </section>`;
+  }
+
+  const localSel = getFourwayLocalSelection(trackKey, fw.currentRound);
   return `
     <section class="card player-card fourway-player-card">
-      <h2>4-Way ${teamPill}</h2>
-      ${body}
-    </section>
-  `;
+      ${head}
+      <p class="fourway-progress">${progress}</p>
+      <div class="fourway-options">
+        ${renderOptions(fw.currentRound, roundData, localSel)}
+      </div>
+      <button type="button" class="primary-action fourway-submit" data-fourway-submit data-round="${fw.currentRound}" ${localSel.length ? "" : "disabled"}>${getSnark("player.fourway.submitButton", "Submit")}</button>
+      ${localSel.length ? "" : `<p class="setting-helper">${getSnark("player.fourway.pickAtLeastOne", "Pick at least one option.")}</p>`}
+    </section>`;
 }
 
 function renderFourwayAudienceDisplay(settings, players) {
@@ -10039,7 +10216,6 @@ function renderFourwayAudienceDisplay(settings, players) {
   const producerIds = getSafeState("producerIds", []);
   const participants = players.filter(p => p.id !== controllerId && !(Array.isArray(producerIds) && producerIds.includes(p.id)));
   const assignments = normalizeTeamAssignments(getTeamAssignments(), players, controllerId);
-  const isSharedTeam = settings.teamModeEnabled && settings.teamScoringMode === "shared";
 
   if (!fw.active) {
     return `
@@ -10050,47 +10226,70 @@ function renderFourwayAudienceDisplay(settings, players) {
       </main>`;
   }
 
+  const isTimed = fw.mode === "timed";
+  const revealed = Boolean(fw.roundRevealed);
+  const totalRounds = fw.rounds.length;
   const tracks = getFourwayTracks(settings, assignments, participants);
-  const roundData = fw.rounds[fw.currentRound];
-  const fixedOptions = fw.fixedOptions;
-  const rotatingOption = roundData?.rotatingOption || "";
-  const options = [...fixedOptions, rotatingOption];
 
   const standings = tracks.map(track => {
     const trackResponses = fw.responses[track] || {};
-    const trackPoints = fw.pointsEarned[track] || 0;
-    const rep = participants.find(p => getTeamTrackKey(p.id, settings, assignments) === track) || null;
-    const label = TEAM_COLORS.includes(track)
-      ? `Team ${track}` + (rep ? ` <small>(${escapeHtml(getPlayerName(rep))})</small>` : "")
-      : escapeHtml(getPlayerName(rep) || track);
-    const parsedTrack = parseCoopScoreKey(track);
-    const displayLabel = parsedTrack ? escapeHtml(getCoopKeyDisplayName(track, participants)) : label;
-    return { track, points: trackPoints, label: displayLabel, responses: trackResponses };
+    const trackPoints = Number(fw.pointsEarned[track] || 0);
+    const answeredCount = Math.min(getFourwayTrackRound(fw, track), totalRounds);
+    const currentAnswered = trackResponses[fw.currentRound] !== undefined;
+    return {
+      track,
+      points: trackPoints,
+      label: fourwayTrackLabel(track, participants, settings, assignments),
+      answeredCount,
+      currentAnswered,
+    };
   }).sort((a, b) => b.points - a.points);
 
-  const standingsHtml = standings.map(({ points, label }, idx) => {
+  const standingsHtml = standings.map(({ points, label, answeredCount, currentAnswered }, idx) => {
     const medal = idx < 3 ? getRankBadgeHtml(idx + 1) : "";
     const rank = medal ? `<span class="standings-rank">${medal}</span>` : `<span class="standings-rank">${idx + 1}.</span>`;
-    return `<li>${rank}<strong>${label}</strong> — <span class="standings-score">${points} pts</span></li>`;
+    const progress = isTimed
+      ? `<span class="fourway-standings-progress">${answeredCount}/${totalRounds}</span>`
+      : (currentAnswered ? `<span class="fourway-standings-check" title="answered">✓</span>` : `<span class="fourway-standings-check is-waiting">…</span>`);
+    return `<li>${rank}<strong>${label}</strong> ${progress} <span class="standings-score">${points} pts</span></li>`;
   }).join("");
 
-  const timerHtml = fw.mode === "timed" && fw.phase === "playing"
-    ? `<div class="audience-timer-row"><span class="audience-timer-label">${getSnark("audience.fourway.timeLeftLabel", "Time left")}</span><span class="audience-timer"><strong data-fourway-time-left>${fw.timeEndsAt ? formatSeconds(Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 1000))) : getSnark("audience.fourway.noTimerLabel", "No timer")}</strong></span></div>`
+  const timerHtml = isTimed && fw.phase === "playing"
+    ? `<div class="audience-timer-row"><span class="audience-timer-label">${getSnark("audience.fourway.timeLeftLabel", "Time left")}</span><span class="audience-timer"><strong data-fourway-time-left>${(() => {
+      const cs = getFourwayTimeLeftCs(fw);
+      return cs === null ? getSnark("audience.fourway.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`;
+    })()}</strong></span></div>`
     : "";
 
-  const roundHtml = fw.phase === "playing"
-    ? `<div class="fourway-audience-question"><h2>${getSnark("audience.fourway.questionTitle", "Round {current} of {total}", { current: fw.currentRound + 1, total: fw.rounds.length })}</h2><p class="fourway-category">${escapeHtml(roundData?.category || "")}</p><div class="fourway-options-audience">${options.map((opt, i) => {
-      const isCorrect = roundData?.correct?.includes(i);
-      return `<span class="fourway-option-audience ${isCorrect ? "correct" : ""}">${escapeHtml(opt)}</span>`;
-    }).join("")}</div></div>`
-    : "";
+  let roundHtml = "";
+  if (fw.phase === "playing") {
+    if (isTimed) {
+      roundHtml = `<div class="fourway-audience-question fourway-audience-race">
+        <p class="audience-pill audience-pill-minigame">${getSnark("audience.fourway.racePill", "Race")}</p>
+        <h2>${getSnark("audience.fourway.raceTitle", "All players answering at their own pace")}</h2>
+        <p class="muted">${getSnark("audience.fourway.raceHint", "Each player advances to the next round when they submit. The shared timer ends the game.")}</p>
+      </div>`;
+    } else {
+      const roundData = fw.rounds[fw.currentRound] || {};
+      const options = [...fw.fixedOptions, roundData?.rotatingOption || ""];
+      roundHtml = `<div class="fourway-audience-question">
+        <h2>${getSnark("audience.fourway.questionTitle", "Round {current} of {total}", { current: fw.currentRound + 1, total: totalRounds })}</h2>
+        <p class="fourway-category">${escapeHtml(roundData?.category || "")}</p>
+        <div class="fourway-options-audience">${options.map((opt, i) => {
+          const isCorrect = revealed && roundData?.correct?.includes(i);
+          return `<span class="fourway-option-audience ${isCorrect ? "correct" : ""}">${escapeHtml(opt)}</span>`;
+        }).join("")}</div>
+        ${revealed ? `<p class="fourway-audience-reveal">${getSnark("audience.fourway.revealed", "Answers revealed")}</p>` : ""}
+      </div>`;
+    }
+  }
 
   const resultsHtml = fw.phase === "results"
     ? `<section class="card audience-card audience-primary"><div class="audience-standings-head"><h2>${getSnark("audience.fourway.finalStandings", "Final Standings")}</h2></div><ul class="bingo-standings audience-standings-big">${standingsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul></section>`
     : `<section class="card audience-card audience-primary"><div class="audience-standings-head"><h2>${getSnark("audience.fourway.standings", "Standings")}</h2></div><ul class="bingo-standings audience-standings-big">${standingsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul></section>`;
 
   return `
-    <main class="layout audience-layout" data-fourway-active="true" data-round-status="open">
+    <main class="layout audience-layout" data-fourway-active="true" data-round-status="${fw.phase === "results" ? "closed" : "open"}">
       <header class="hero audience-hero">
         <div class="audience-hero-main"><p class="prejoin-kicker">Audience display · <span class="audience-pill audience-pill-minigame">4-Way</span></p><h1 class="audience-title">4-Way</h1><p class="muted">${getSnark("audience.misc.roomPrefix", `Room ${getRoomCode() || "..."}`, { code: getRoomCode() || "..." })}</p></div>
       </header>
@@ -10105,90 +10304,148 @@ function renderFourwayHostPanel(settings, players) {
   if (!isHost()) return `<section class="card host-panel"><p>Producers cannot control 4-Way. The host must manage it.</p></section>`;
   const fw = getFourway();
   const controllerId = getControllerId();
-  const producerIds = getSafeState("producerIds", []);
   const assignments = normalizeTeamAssignments(getTeamAssignments(), players, controllerId);
-  const isSharedTeam = settings.teamModeEnabled && settings.teamScoringMode === "shared";
-  const tracks = getFourwayTracks(settings, assignments, players);
+  const liveTracks = getFourwayTracks(settings, assignments, players);
+  const totalRounds = fw.rounds.length;
+  const isTimed = fw.mode === "timed";
 
   if (!fw.active) {
-    const fixedOpts = fw.fixedOptions.map((o, i) => `<div class="fourway-setup-fixed">Fixed ${i + 1}: ${escapeHtml(o || "—")}</div>`).join("");
-    const roundsHtml = fw.rounds.map((r, i) => `
-      <div class="fourway-setup-round">
-        <strong>Round ${i + 1}</strong> — Category: ${escapeHtml(r.category || "—")} | Rotating: ${escapeHtml(r.rotatingOption || "—")} | Correct: ${(r.correct || []).map(c => c + 1).join(", ")}
-      </div>`).join("");
+    const fixedOpts = fw.fixedOptions.map((o, i) => `<li><span class="fourway-setup-num">${i + 1}</span>${escapeHtml(o || "—")}</li>`).join("");
+    const roundsHtml = fw.rounds.map((r, i) => {
+      const opts = [...fw.fixedOptions, r.rotatingOption || ""];
+      const correct = (r.correct || []).map(c => opts[c]).filter(Boolean);
+      return `
+        <li class="fourway-setup-round">
+          <div class="fourway-setup-round-head"><strong>Round ${i + 1}</strong><span class="muted">${escapeHtml(r.category || "—")}</span></div>
+          <div class="fourway-setup-round-opts">${opts.map((opt, oi) => `<span class="fourway-setup-opt${(r.correct || []).includes(oi) ? " is-correct" : ""}">${escapeHtml(opt || "—")}</span>`).join("")}</div>
+          <div class="muted fourway-setup-answer">${getSnark("host.fourway.correctLabel", "Correct")}: ${escapeHtml(correct.join(", ") || "—")}</div>
+        </li>`;
+    }).join("");
+    const secondsOptions = FOURWAY_TIMED_OPTIONS.map(sec =>
+      `<option value="${sec}" ${Number(fw.timedSeconds) === sec ? "selected" : ""}>${sec === 0 ? getSnark("host.fourway.noTimerOption", "No timer") : `${sec}s`}</option>`
+    ).join("");
+    const noRounds = !fw.fixedOptions.length || !fw.rounds.length;
     return `
       <section class="card host-panel fourway-host-panel">
         <h2>4-Way Setup</h2>
-        <p class="muted">3 fixed options + 1 rotating per round. Players pick which apply. +500 per correct pick, −500 per wrong/missed.</p>
-        <div class="fourway-setup-fixed-options">${fixedOpts}</div>
-        <div class="fourway-setup-rounds">${roundsHtml || "<p class='muted'>No rounds configured.</p>"}</div>
-        <div class="host-actions" style="margin-top:0.9rem">
-          <button type="button" class="primary-action" data-fourway-start="timed" ${!fw.fixedOptions.length || !fw.rounds.length ? "disabled" : ""}>Start Timed</button>
-          <button type="button" class="primary-action" data-fourway-start="hostPaced" ${!fw.fixedOptions.length || !fw.rounds.length ? "disabled" : ""}>Start Host-Paced</button>
+        <p class="muted">3 fixed options + 1 rotating per round. Players pick which apply. +${normalizeFourwayPoints(fw.correctPoints, FOURWAY_CORRECT_POINTS, 1)} per correct box, −${normalizeFourwayPoints(fw.penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0)} per wrong box.</p>
+        <div class="fourway-setup-fixed-options">
+          <h3>${getSnark("host.fourway.fixedOptionsTitle", "Fixed options")}</h3>
+          <ol class="fourway-setup-fixed-list">${fixedOpts || "<li class='muted'>None configured.</li>"}</ol>
         </div>
-        <div class="host-actions" style="margin-top:0.6rem">
+        <div class="fourway-setup-rounds">
+          <h3>${getSnark("host.fourway.roundsTitle", "Rounds")}</h3>
+          <ul class="fourway-setup-round-list">${roundsHtml || "<li class='muted'>No rounds configured.</li>"}</ul>
+        </div>
+        <label class="fourway-timed-label">${getSnark("host.fourway.timedSecondsLabel", "Timed mode length")}
+          <select data-fourway-timed-seconds>${secondsOptions}</select>
+        </label>
+        <div class="host-actions fourway-start-actions">
+          <button type="button" class="primary-action" data-fourway-start="timed" ${noRounds ? "disabled" : ""}>${getSnark("host.fourway.startTimed", "Start Timed")}</button>
+          <button type="button" class="primary-action" data-fourway-start="hostPaced" ${noRounds ? "disabled" : ""}>${getSnark("host.fourway.startHostPaced", "Start Host-Paced")}</button>
+        </div>
+        <div class="host-actions">
           <button type="button" data-fourway-exit>Return to buzzer mode</button>
         </div>
       </section>
     `;
   }
 
-  // Live / Results view
-  const roundData = fw.rounds[fw.currentRound];
-  const fixedOptions = fw.fixedOptions;
-  const rotatingOption = roundData?.rotatingOption || "";
-  const options = [...fixedOptions, rotatingOption];
+  const startTracks = Array.isArray(fw.trackKeys) && fw.trackKeys.length ? fw.trackKeys : liveTracks;
+  const trackKeys = [...new Set([...startTracks, ...liveTracks])];
+  const currentRoundData = fw.rounds[fw.currentRound] || {};
+  const revealed = Boolean(fw.roundRevealed) || fw.phase === "results";
 
-  const trackRows = tracks.map(track => {
+  const trackRows = trackKeys.map(track => {
     const trackResponses = fw.responses[track] || {};
-    const trackPoints = fw.pointsEarned[track] || 0;
-    const rep = players.find(p => getTeamTrackKey(p.id, settings, assignments) === track) || null;
-    const parsedTrack = parseCoopScoreKey(track);
-    const label = parsedTrack ? escapeHtml(getCoopKeyDisplayName(track, players)) : (TEAM_COLORS.includes(track) ? `Team ${track}` + (rep ? ` <small>(${escapeHtml(getPlayerName(rep))})</small>` : "") : escapeHtml(getPlayerName(rep) || track));
-    const currentSel = trackResponses[fw.currentRound] || [];
-    return { track, points: trackPoints, label, currentSel };
+    const answeredCount = Math.min(getFourwayTrackRound(fw, track), totalRounds);
+    const currentAnswered = trackResponses[fw.currentRound] !== undefined;
+    const points = Number(fw.pointsEarned[track] || 0);
+    return {
+      track,
+      points,
+      label: fourwayTrackLabel(track, players, settings, assignments),
+      answeredCount,
+      currentAnswered,
+      currentSel: Array.isArray(trackResponses[fw.currentRound]) ? trackResponses[fw.currentRound] : [],
+    };
   }).sort((a, b) => b.points - a.points);
 
-  const trackRowsHtml = trackRows.map(({ points, label, currentSel }) => {
-    const selHtml = currentSel.length ? currentSel.map(i => `<span class="fourway-host-sel ${roundData?.correct?.includes(i) ? "correct" : "wrong"}">${i + 1}</span>`).join(" ") : "—";
-    return `<li><strong>${label}</strong> — ${points} pts — Selection: ${selHtml}</li>`;
+  const trackRowsHtml = trackRows.map(({ points, label, answeredCount, currentAnswered, currentSel }) => {
+    let status;
+    if (fw.phase === "results" || revealed) {
+      const roundPts = currentAnswered ? fourwayRoundPoints(currentRoundData, currentSel, fw.correctPoints, fw.penaltyPoints) : fourwayMissedRoundPoints(currentRoundData, fw.penaltyPoints);
+      status = `<span class="fourway-host-status ${roundPts >= 0 ? "is-pos" : "is-neg"}">${roundPts >= 0 ? "+" : ""}${roundPts}</span>`;
+    } else if (isTimed) {
+      status = `<span class="fourway-host-progress">${answeredCount}/${totalRounds}</span>`;
+    } else {
+      status = currentAnswered
+        ? `<span class="fourway-host-progress is-done">${getSnark("host.fourway.answered", "Answered")}</span>`
+        : `<span class="fourway-host-progress is-waiting">${getSnark("host.fourway.waiting", "Waiting")}</span>`;
+    }
+    return `<li>${status}<strong>${label}</strong> <span class="standings-score">${points} pts</span></li>`;
   }).join("");
 
   if (fw.phase === "results") {
     return `
       <section class="card host-panel fourway-host-panel">
-        <h2>4-Way — Results</h2>
-        <p class="muted">Round ${fw.currentRound + 1} of ${fw.rounds.length}: ${escapeHtml(roundData?.category || "")}</p>
-        <div class="fourway-options-result">
-          ${options.map((opt, i) => `<span class="fourway-option-result ${roundData?.correct?.includes(i) ? "correct" : ""}">${escapeHtml(opt)}</span>`).join("")}
-        </div>
-        <ul class="fourway-standings">${trackRowsHtml || "<li class='muted'>No players.</li>"}</ul>
-        <div class="host-actions" style="margin-top:0.9rem">
-          ${fw.currentRound + 1 < fw.rounds.length ? `<button type="button" class="primary-action" data-fourway-next>Next Round</button>` : ""}
-          <button type="button" data-fourway-end>End 4-Way</button>
+        <h2>4-Way — ${getSnark("host.fourway.resultsTitle", "Results")}</h2>
+        <p class="muted">${getSnark("host.fourway.resultsSummary", "Rounds complete: {total}", { total: totalRounds })}</p>
+        <ul class="fourway-standings">${trackRowsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul>
+        <div class="host-actions">
+          <button type="button" data-fourway-reset>${getSnark("host.fourway.resetButton", "Reset 4-Way")}</button>
           <button type="button" data-fourway-exit>Return to buzzer mode</button>
         </div>
       </section>
     `;
   }
 
-  // Live view
-  const timerHtml = fw.mode === "timed"
-    ? `<div class="fourway-timer">${getSnark("host.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left">${fw.timeEndsAt ? formatSeconds(Math.max(0, Math.ceil((fw.timeEndsAt - now()) / 1000))) : getSnark("host.fourway.noTimerLabel", "No timer")}</strong></div>`
+  const timerHtml = isTimed
+    ? `<div class="fourway-timer">${getSnark("host.fourway.timeLeftLabel", "Time left")}: <strong data-fourway-time-left>${(() => {
+        const cs = getFourwayTimeLeftCs(fw);
+        return cs === null ? getSnark("host.fourway.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`;
+      })()}</strong></div>`
     : "";
 
+  if (isTimed) {
+    const finishedCount = trackRows.filter(t => t.answeredCount >= totalRounds).length;
+    return `
+      <section class="card host-panel fourway-host-panel">
+        <h2>4-Way — ${getSnark("host.fourway.timedTitle", "Timed")}</h2>
+        <p class="muted">${getSnark("host.fourway.timedHint", "Players answer all rounds at their own pace. The shared timer ends the game.")}</p>
+        ${timerHtml}
+        <p class="fourway-progress">${getSnark("host.fourway.finishedCount", "{done} of {total} finished all rounds", { done: finishedCount, total: trackRows.length })}</p>
+        <ul class="fourway-standings">${trackRowsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul>
+        <div class="host-actions">
+          <button type="button" class="primary-action" data-fourway-end>${getSnark("host.fourway.endNow", "End 4-Way now")}</button>
+          <button type="button" data-fourway-exit>Return to buzzer mode</button>
+        </div>
+      </section>
+    `;
+  }
+
+  const options = [...fw.fixedOptions, currentRoundData.rotatingOption || ""];
+  const optionsHtml = options.map((opt, i) => {
+    const isCorrect = revealed && (currentRoundData.correct || []).includes(i);
+    return `<span class="fourway-option-live${isCorrect ? " is-correct" : ""}">${escapeHtml(opt || "—")}</span>`;
+  }).join("");
+  const canNext = fw.currentRound + 1 < totalRounds;
   return `
     <section class="card host-panel fourway-host-panel">
-      <h2>4-Way — Live ${fw.mode === "timed" ? "(Timed)" : "(Host-Paced)"}</h2>
-      <p class="muted">Round ${fw.currentRound + 1} of ${fw.rounds.length}: ${escapeHtml(roundData?.category || "")}</p>
-      ${timerHtml}
-      <div class="fourway-options-live">
-        ${options.map((opt, i) => `<span class="fourway-option-live ${roundData?.correct?.includes(i) ? "correct" : ""}">${escapeHtml(opt)}</span>`).join("")}
-      </div>
-      <ul class="fourway-standings">${trackRowsHtml || "<li class='muted'>No players.</li>"}</ul>
-      <div class="host-actions" style="margin-top:0.9rem">
-        ${fw.mode === "hostPaced" && fw.currentRound + 1 < fw.rounds.length ? `<button type="button" class="primary-action" data-fourway-next>Next Round</button>` : ""}
-        <button type="button" data-fourway-end>End 4-Way</button>
+      <h2>4-Way — ${getSnark("host.fourway.hostPacedTitle", "Host-Paced")}</h2>
+      <p class="fourway-progress">${getSnark("host.fourway.roundProgress", "Round {current} of {total}: {category}", { current: fw.currentRound + 1, total: totalRounds, category: currentRoundData.category || "" })}</p>
+      <div class="fourway-options-live">${optionsHtml}</div>
+      ${revealed
+        ? `<p class="fourway-audience-reveal">${getSnark("host.fourway.revealed", "Answers revealed")}</p>`
+        : `<p class="muted">${getSnark("host.fourway.waitingSubmit", "Waiting for players to submit, then reveal.")}</p>`}
+      <ul class="fourway-standings">${trackRowsHtml || `<li class='muted'>${getSnark("shared.bingo.noPlayersYet", "No players yet.")}</li>`}</ul>
+      <div class="host-actions">
+        ${revealed
+          ? (canNext
+            ? `<button type="button" class="primary-action" data-fourway-next>${getSnark("host.fourway.nextRound", "Next Round")}</button>`
+            : `<button type="button" class="primary-action" data-fourway-end>${getSnark("host.fourway.showResults", "Show Results")}</button>`)
+          : `<button type="button" class="primary-action" data-fourway-reveal>${getSnark("host.fourway.revealButton", "Reveal Answers")}</button>`}
+        <button type="button" data-fourway-end>${getSnark("host.fourway.endNow", "End 4-Way now")}</button>
         <button type="button" data-fourway-exit>Return to buzzer mode</button>
       </div>
     </section>
@@ -10338,11 +10595,11 @@ function renderQuixortHostPanel(settings, players) {
 }
 function renderQuixortPlayerPanel(settings, mePlayer) {
   const qx = getQuixort();
-  if (isCoopMode(settings)) {
-    return `<section class="card player-card"><h2>Quixort</h2><p class="muted">${getSnark("player.quixort.coopBlocked", "Quixort is off limits in coopertition mode.")}</p></section>`;
-  }
+  const quirkNotice = isQuirkMode(settings)
+    ? `<p class="muted">${getSnark("shared.quirk.notice", "This question type does not have per-slot support, you are using quirk mode. Points are split evenly across your group.")}</p>`
+    : "";
   if (!qx.active) {
-    return `<section class="card player-card"><h2>Quixort</h2><p class="muted">${getSnark("player.quixort.waitingHost", "Waiting for the host to start...")}</p></section>`;
+    return `<section class="card player-card"><h2>Quixort</h2><p class="muted">${getSnark("player.quixort.waitingHost", "Waiting for the host to start...")}</p>${quirkNotice}</section>`;
   }
   const participants = currentParticipants();
   const assignments = normalizeTeamAssignments(getTeamAssignments(), participants, getControllerId());
@@ -10352,7 +10609,7 @@ function renderQuixortPlayerPanel(settings, mePlayer) {
   const teamPill = isSharedTeam && myTeamColor ? `<span class="team-pill team-${myTeamColor}">${myTeamColor}</span>` : "";
   const run = qx.runs?.[trackKey];
   if (!run || !Array.isArray(qx.expectedTracks) || !qx.expectedTracks.includes(trackKey)) {
-    return `<section class="card player-card"><h2>Quixort ${teamPill}</h2><p class="muted">${getSnark("player.quixort.sittingOut", "You joined after this round started — sit back and watch!")}</p></section>`;
+    return `<section class="card player-card"><h2>Quixort ${teamPill}</h2><p class="muted">${getSnark("player.quixort.sittingOut", "You joined after this round started — sit back and watch!")}</p>${quirkNotice}</section>`;
   }
   const deck = Array.isArray(run.deck) ? run.deck : [];
   const row = Array.isArray(run.row) ? run.row : [];
@@ -10363,6 +10620,7 @@ function renderQuixortPlayerPanel(settings, mePlayer) {
     return `
       <section class="card player-card">
         <h2>Quixort ${teamPill}</h2>
+        ${quirkNotice}
         <h3>${getSnark("player.quixort.resultsTitle", "Results")} — <strong>${scored.total}</strong> pts${perfectPill}</h3>
         <p class="muted">${getSnark("player.quixort.pairsCount", `${scored.concordant}/${scored.totalPairs} pairs in order`, { good: scored.concordant, pairs: scored.totalPairs })}, ${scored.trashCorrect} trash sorted${scored.misclass ? `, ${scored.misclass} misclass` : ""}${scored.bonus ? ` + ${scored.bonus} bonus` : ""} = <strong>${scored.total}</strong> pts</p>
         <details class="quixort-details" open><summary>${getSnark("player.quixort.howScored", "How scored")}</summary>${renderQuixortBreakdownHtml(qx, run, scored)}</details>
@@ -10371,7 +10629,7 @@ function renderQuixortPlayerPanel(settings, mePlayer) {
       </section>`;
   }
   if (run.finished) {
-    return `<section class="card player-card"><h2>Quixort ${teamPill}</h2><p class="muted">${getSnark("player.quixort.runDone", "All sorted! Wait for results.")}</p></section>`;
+    return `<section class="card player-card"><h2>Quixort ${teamPill}</h2><p class="muted">${getSnark("player.quixort.runDone", "All sorted! Wait for results.")}</p>${quirkNotice}</section>`;
   }
   const entry = deck[Number(run.deckPos) || 0];
   const blockText = escapeHtml(getQuixortBlockText(qx, entry));
@@ -10421,6 +10679,7 @@ function renderQuixortPlayerPanel(settings, mePlayer) {
   return `
     <section class="card player-card">
       <h2>Quixort ${teamPill}</h2>
+      ${quirkNotice}
       ${turnBanner}
       <div class="quixort-timer">${getSnark("player.quixort.timeLeftLabel", "Time left")}: <strong data-quixort-time-left data-quixort-track="${escapeHtml(trackKey)}">${(() => { const cs = getQuixortRunTimeLeftCs(run, qx); return cs === null || cs === undefined ? getSnark("player.quixort.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`; })()}</strong></div>
       <div class="quixort-progress" aria-hidden="true"><div class="quixort-progress-fill" style="width:${progressPct}%"></div></div>
@@ -10672,14 +10931,17 @@ function renderFibbagePlayerPanel(settings, mePlayer) {
   const trackKey = getTeamTrackKey(mePlayer.id, settings, assignments);
   const myTeamColor = getPlayerTeamColor(mePlayer.id, assignments);
   const teamPill = isSharedTeam && myTeamColor ? `<span class="team-pill team-${myTeamColor}">${myTeamColor}</span>` : "";
+  const quirkNotice = isQuirkMode(settings)
+    ? `<p class="muted">${getSnark("shared.quirk.notice", "This question type does not have per-slot support, you are using quirk mode. Points are split evenly across your group.")}</p>`
+    : "";
   if (isControllerPlayer() || isProducer()) {
     return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2><p class="muted">Host/Producer has no lie input.</p></section>`;
   }
-  if (settings.teamModeEnabled && !myTeamColor) {
+  if (!isQuirkMode(settings) && settings.teamModeEnabled && !myTeamColor) {
     return `<section class="card player-card"><h2>Fibbage</h2><p class="muted">${getSnark("player.buzzer.waitingTeamAssignment","Waiting For Team Assignment")}</p></section>`;
   }
   if (!fb.active) {
-    return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2><p class="muted">${getSnark("player.fibbage.waitingHost","Waiting for the host to start...")}</p></section>`;
+    return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2><p class="muted">${getSnark("player.fibbage.waitingHost","Waiting for the host to start...")}</p>${quirkNotice}</section>`;
   }
   const notice = getRecentBuzzNotice();
   if (fb.phase === "lying") {
@@ -10688,10 +10950,11 @@ function renderFibbagePlayerPanel(settings, mePlayer) {
     const err = fb.lieErrors[trackKey] || "";
     const timeLeft = (() => { const cs = getFibbageLieTimeLeftCs(fb); return cs === null || cs === undefined ? getSnark("player.fibbage.noTimerLabel", "No timer") : `${formatSeconds(cs)}s`; })();
     if (blocked) return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2><p class="muted">Your lie was blocked by the host.</p></section>`;
-    if (already) return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2><p class="muted">Lie submitted: "${escapeHtml(fb.lies[trackKey])}"</p><p class="muted">Time left: <strong data-fibbage-time-left>${timeLeft}</strong></p>${notice?`<p class="muted">${notice}</p>`:""}</section>`;
+    if (already) return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2>${quirkNotice}<p class="muted">Lie submitted: "${escapeHtml(fb.lies[trackKey])}"</p><p class="muted">Time left: <strong data-fibbage-time-left>${timeLeft}</strong></p>${notice?`<p class="muted">${notice}</p>`:""}</section>`;
     return `
       <section class="card player-card">
         <h2>Fibbage ${teamPill}</h2>
+        ${quirkNotice}
         <p class="muted">Write a lie to fool other players. Time left: <strong data-fibbage-time-left>${timeLeft}</strong></p>
         ${err?`<p class="error-text">${escapeHtml(err)}</p>`:""}
         ${notice?`<p class="muted">${notice}</p>`:""}
@@ -10710,7 +10973,7 @@ function renderFibbagePlayerPanel(settings, mePlayer) {
     if (alreadyVoted) {
       const idx = fb.votes[trackKey];
       const choice = (fb.choices||[])[Number(idx)];
-      return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2><p class="muted">You voted for "${escapeHtml(choice?choice.text:"")}"</p><p class="muted">Time left: <strong data-fibbage-time-left>${timeLeft}</strong></p></section>`;
+      return `<section class="card player-card"><h2>Fibbage ${teamPill}</h2>${quirkNotice}<p class="muted">You voted for "${escapeHtml(choice?choice.text:"")}"</p><p class="muted">Time left: <strong data-fibbage-time-left>${timeLeft}</strong></p></section>`;
     }
     const choices = fb.choices||[];
     const buttons = choices.map((c,i)=>{
@@ -10720,6 +10983,7 @@ function renderFibbagePlayerPanel(settings, mePlayer) {
     return `
       <section class="card player-card">
         <h2>Fibbage — Vote ${teamPill}</h2>
+        ${quirkNotice}
         <p class="muted">Pick the truth. You cannot pick your own lie. Time left: <strong data-fibbage-time-left>${timeLeft}</strong></p>
         ${notice?`<p class="muted">${notice}</p>`:""}
         <div class="fibbage-vote-list">${buttons}</div>
@@ -10750,6 +11014,7 @@ function renderFibbagePlayerPanel(settings, mePlayer) {
     return `
       <section class="card player-card">
         <h2>Fibbage — Results ${teamPill}</h2>
+        ${quirkNotice}
         <p class="muted">You earned <strong>${pts} pts</strong> (500 per fool, 1000 for truth, ×${fb.multiplier})</p>
         <ul class="fibbage-choices-list">${list}</ul>
         ${!revealed.all && revealed.singleIdx===null?'<p class="muted">Waiting for host to reveal...</p>':''}
@@ -11068,7 +11333,7 @@ function renderCoopSetupCard(settings, mePlayer, roster) {
   const groupDefault = roster?.group || getPlayerName(mePlayer) || "";
   const nameFields = count > 1
     ? [0, 1, 2].slice(0, count).map((i) => {
-        const hint = getCoopKeyHint(i, count);
+        const hint = getCoopKeyHint(i, count, settings.optionCount);
         const prefill = roster?.slots?.[i] || savedNames[i] || "";
         return `
           <label>Player ${i + 1} name (key ${hint})
@@ -11109,7 +11374,7 @@ function renderCoopStrip(settings, round, deviceId, count) {
   for (let slot = 0; slot < count; slot++) {
     const key = getCoopScoreKey(deviceId, slot);
     const name = getCoopSlotName(deviceId, slot);
-    const hint = getCoopKeyHint(slot, count);
+    const hint = getCoopKeyHint(slot, count, settings.optionCount);
     const score = Number(scores[key] || 0);
     const mood = getCoopCharMoodForKey(key, round);
     const muted = isCoopSlotMuted(settings, deviceId, slot);
@@ -11206,6 +11471,7 @@ function renderCoopGroupBuzzer(settings, round, deviceId, count) {
 function renderCoopPlayerArea(settings, round, mePlayer, timeLeftCs) {
   const deviceId = mePlayer.id;
   const count = getCoopSlotCount(deviceId);
+  const coopKeyLegend = renderCoopKeyLegend(deviceId, count);
   const group = getCoopGroupName(deviceId, getPlayerName(mePlayer));
   const timeText = timeLeftCs === null || timeLeftCs === undefined ? getSnark("player.buzzer.noTimerLabel", "No timer") : `${formatSeconds(timeLeftCs)}s`;
   const editBtn = settings.coopAllowEdit
@@ -11228,7 +11494,7 @@ function renderCoopPlayerArea(settings, round, mePlayer, timeLeftCs) {
     const tabs = count > 1
       ? `<div class="coop-text-tabs">${[0, 1, 2].slice(0, count).map((slot) => {
           const on = slot === activeSlot ? "is-on" : "";
-          return `<button type="button" class="toggle-chip ${on}" data-coop-text-tab="${slot}">${escapeHtml(getCoopSlotName(deviceId, slot))} <kbd>${getCoopKeyHint(slot, count)}</kbd></button>`;
+          return `<button type="button" class="toggle-chip ${on}" data-coop-text-tab="${slot}">${escapeHtml(getCoopSlotName(deviceId, slot))} <kbd>${getCoopKeyHint(slot, count, settings.optionCount)}</kbd></button>`;
         }).join("")}</div>`
       : "";
     const helper = playerDisabled
@@ -11245,6 +11511,7 @@ function renderCoopPlayerArea(settings, round, mePlayer, timeLeftCs) {
         <h2>${escapeHtml(group)}</h2>
         <p class="muted">${helper}</p>
         <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
+        ${coopKeyLegend}
         ${tabs}
         <div class="text-entry">
           <input id="answer-entry" type="text" maxlength="120" placeholder="${getSnark("player.buzzer.answerPlaceholder", "Type your answer")}" ${disabledAttr} />
@@ -11260,6 +11527,7 @@ function renderCoopPlayerArea(settings, round, mePlayer, timeLeftCs) {
     <section class="card player-card coop-player-card">
       <h2>${escapeHtml(group)}</h2>
       <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
+      ${coopKeyLegend}
       ${renderCoopGroupBuzzer(settings, round, deviceId, count)}
       ${renderCoopStrip(settings, round, deviceId, count)}
       ${editBtn}
@@ -11303,11 +11571,40 @@ function renderCoopRoulettePanel(settings, round, mePlayer, count, group, editBt
   `;
 }
 
+// Keyboard legend shown on the player buzzer card only. Other Q/B/P hints
+// (setup labels, score strip, snark, host helper) deliberately stay unchanged.
+function renderNormalKeyLegend(settings) {
+  const layout = normalizeChoiceLayout(settings.choiceLayout);
+  const rows = layout === "diamond"
+    ? [`<kbd>W</kbd>/<kbd>↑</kbd> Y`, `<kbd>A</kbd>/<kbd>←</kbd> X`, `<kbd>S</kbd>/<kbd>↓</kbd> A`, `<kbd>D</kbd>/<kbd>→</kbd> B`]
+    : layout === "grid"
+      ? [`<kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd> = 1–3`, `<kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> = 4–6`]
+      : [`<kbd>1</kbd>–<kbd>8</kbd> pick an option`];
+  return `<div class="key-legend"><span class="key-legend-title">Keyboard</span>${rows.map((row) => `<span class="key-legend-row">${row}</span>`).join("")}</div>`;
+}
+
+function renderCoopKeyLegend(deviceId, count) {
+  if (count <= 1) return "";
+  const rows = [];
+  for (let slot = 0; slot < count; slot++) {
+    const keys = COOP_CLUSTER_CODES[slot]
+      .map((code) => `<kbd>${escapeHtml(KEY_CODE_LABELS[code] || code)}</kbd>`)
+      .join("");
+    rows.push(`<span class="key-legend-row"><span class="key-legend-name">${escapeHtml(getCoopSlotName(deviceId, slot))}</span>${keys}</span>`);
+  }
+  const buzzKeys = count === 2
+    ? `<kbd>Q</kbd>/<kbd>P</kbd>`
+    : `<kbd>Q</kbd>/<kbd>B</kbd>/<kbd>P</kbd>`;
+  rows.push(`<span class="key-legend-row">${buzzKeys} buzz in</span>`);
+  return `<div class="key-legend"><span class="key-legend-title">Option keys</span>${rows.join("")}</div>`;
+}
+
 // =============================================================================
 // Player buzzer panel — shows appropriate UI depending on game state
 // (roulette, screw, buttons, text entry, etc.)
 // =============================================================================
 function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
+  const keyLegend = renderNormalKeyLegend(settings);
   if (isCoopMode(settings) && !isControllerPlayer() && !isProducer()) {
     const gate = renderCoopGate(settings, mePlayer);
     if (gate) return gate;
@@ -11317,7 +11614,10 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
   if (isFibbageMode()) return renderFibbagePlayerPanel(settings, mePlayer);
   if (isQuixortMode()) return renderQuixortPlayerPanel(settings, mePlayer);
   if (isRoadkillMode()) return renderRoadkillPlayerPanel(settings, mePlayer);
-  if (isFourwayMode()) return renderFourwayPlayerPanel(settings, mePlayer);
+  if (isFourwayMode()) {
+    if (isControllerPlayer() || isProducer()) return "";
+    return renderFourwayPlayerPanel(settings, mePlayer);
+  }
   console.log("renderBuzzerPanel: status=", round?.status, "timeLeftCs=", timeLeftCs, "me=", mePlayer?.id);
   // Host/producer have the full host panel already — no buzzer card needed.
   if (isControllerPlayer() || isProducer()) {
@@ -11441,6 +11741,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
       return `
         <section class="card player-card">
           ${screweeHead}
+          ${keyLegend}
           <button type="button" class="${appendTeamButtonClass("big-red")}" data-buzz="1" ${disabledAttr}>${singleBuzzerContent()}</button>
         </section>
       `;
@@ -11457,6 +11758,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
       return `
         <section class="card player-card">
           ${screweeHead}
+          ${keyLegend}
           <div class="${count === 6 ? "six-grid" : "eight-grid"}">${buttons}</div>
         </section>
       `;
@@ -11478,6 +11780,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
       return `
         <section class="card player-card">
           ${screweeHead}
+          ${keyLegend}
           ${renderChoiceLayout4(normalizeChoiceLayout(settings.choiceLayout), [[1, "pos-a"], [2, "pos-x"], [3, "pos-b"], [4, "pos-y"]], button, roundLabel)}
         </section>
       `;
@@ -11489,6 +11792,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
     return `
       <section class="card player-card">
         ${screweeHead}
+        ${keyLegend}
         <div class="six-grid">${fallbackButtons}</div>
       </section>
     `;
@@ -11586,6 +11890,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
     return `
       <section class="card player-card">
         <h2>${getSnark("player.buzzer.yourBuzzerTitle", "Your Buzzer")}</h2>
+        ${keyLegend}
         <p class="muted">${optionDisabled ? getSnark("player.buzzer.singleBuzzerDisabled", "This buzzer is disabled by the Host.") : helperText}</p>
         ${myScoreLine}
         <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
@@ -11609,6 +11914,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
     return `
       <section class="card player-card">
         <h2>${getSnark("player.buzzer.yourBuzzerTitle", "Your Buzzer")}</h2>
+        ${keyLegend}
         <p class="muted">${helperText}</p>
         ${myScoreLine}
         <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
@@ -11632,6 +11938,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
     return `
       <section class="card player-card">
         <h2>${getSnark("player.buzzer.yourBuzzerTitle", "Your Buzzer")}</h2>
+        ${keyLegend}
         <p class="muted">${helperText}</p>
         ${myScoreLine}
         <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
@@ -11671,6 +11978,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
     return `
       <section class="card player-card">
         <h2>${getSnark("player.buzzer.yourBuzzerTitle", "Your Buzzer")}</h2>
+        ${keyLegend}
         <p class="muted">${helperText}</p>
         ${myScoreLine}
         <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
@@ -11694,6 +12002,7 @@ function renderBuzzerPanel(settings, round, mePlayer, timeLeftCs) {
   return `
     <section class="card player-card">
       <h2>${getSnark("player.buzzer.yourBuzzerTitle", "Your Buzzer")}</h2>
+      ${keyLegend}
         ${myScoreLine}
       <p class="muted">${helperText}</p>
       <p class="muted">${getSnark("player.buzzer.timeLeftLabel", "Time left")}: <strong data-live-time-left>${timeText}</strong></p>
@@ -13167,6 +13476,8 @@ function episodeRunLoad(index) {
     setState("fourway", {
       ...freshFourwayState(),
       fixedOptions: [...item.fixedOptions],
+      correctPoints: normalizeFourwayPoints(item.correctPoints, FOURWAY_CORRECT_POINTS, 1),
+      penaltyPoints: normalizeFourwayPoints(item.penaltyPoints, FOURWAY_INCORRECT_PENALTY, 0),
       rounds: item.rounds.map(r => ({
         category: r.category,
         rotatingOption: r.rotatingOption,
@@ -13511,7 +13822,17 @@ function getCreditsPlayerSections(players, scores, settings, controllerId, produ
         if (members.length === 0) return null;
         const total = isShared
           ? Number(scores[getTeamScoreKey(teamColor)] || 0)
-          : members.reduce((sum, member) => sum + (Number.isFinite(member.total) ? member.total : 0), 0);
+          : (() => {
+              const baseTotal = members.reduce((sum, member) => sum + (Number.isFinite(member.total) ? member.total : 0), 0);
+              if (settings.allianceScoringFairnessEnabled) {
+                const fairness = getAllianceFairnessData(players, scores, settings, controllerId);
+                const adj = fairness.adjustments[teamColor];
+                if (adj && adj.memberCount > 0) {
+                  return baseTotal + adj.adjustment;
+                }
+              }
+              return baseTotal;
+            })();
         return { name: teamColor, total, members };
       })
       .filter(Boolean);
@@ -14353,19 +14674,19 @@ function renderHostSettings(settings, round, timeLeftCs, players, controllerId) 
                 <p class="setting-helper">Same tiles but no collection race — the tiles are "Before, Never, After". Pick the correct one for every question, then Start Cycling — players buzz to score as tiles light up. Every round scores fresh, nothing is collected and there is no winner. (From YDKJ: Louder Faster Funnier, remade in the fangame YDKJ: The Re-ride, Recommended for small games (2-5 players) or team mode, not reccomended for large games)</p>
               </div>
               <div>
-                <button type="button" data-set-mode="disordat" ${settingDisabledAttr} ${settings.inputMode === "disordat" || isCoopMode(settings) ? "disabled" : ""}>Dis or Dat</button>
-                <p class="setting-helper">The YDKJ classic itself! You read 7 things aloud; players answer Dis, Dat, or Both on their devices. Set the correct answer for each question first, then pick a mode. Timed (One Play or All Play) is a ${Number(settings.disOrDatTimedSeconds ?? 30) === 0 ? "no-timer" : `${settings.disOrDatTimedSeconds || 30}-second`} race (30-second games carry a finish-fast bonus; longer timed games score no time bonus); Host Paced advances each question manually. (in every JACK game, One play recommended for small games, All play recommended for large games, may not be as enjoyable in team mode, but hey, im not your parental figure)${isCoopMode(settings) ? " Off limits in coopertition mode." : ""}</p>
+                <button type="button" data-set-mode="disordat" ${settingDisabledAttr} ${settings.inputMode === "disordat" ? "disabled" : ""}>Dis or Dat</button>
+                <p class="setting-helper">The YDKJ classic itself! You read 7 things aloud; players answer Dis, Dat, or Both on their devices. Set the correct answer for each question first, then pick a mode. Timed (One Play or All Play) is a ${Number(settings.disOrDatTimedSeconds ?? 30) === 0 ? "no-timer" : `${settings.disOrDatTimedSeconds || 30}-second`} race (30-second games carry a finish-fast bonus; longer timed games score no time bonus); Host Paced advances each question manually. (in every JACK game, One play recommended for small games, All play recommended for large games, may not be as enjoyable in team mode, but hey, im not your parental figure)${isCoopMode(settings) ? " Runs in quirk mode with coop: one unit per device, points split evenly across the group." : ""}</p>
               </div>
               <div>
-                <button type="button" data-set-mode="fibbage" ${settingDisabledAttr} ${settings.inputMode === "fibbage" || isCoopMode(settings) ? "disabled" : ""}>Fibbage</button>
-                <p class="setting-helper">The famous Jackbox fibbing game. Host sets truth (before the players start lying). Players submit lies, shows shuffled lies+truth, players vote, host reveals one-by-one or Show All. 500 per fool, 1000 for truth, (configurable).${isCoopMode(settings) ? " Off limits in coopertition mode." : ""}</p>
+                <button type="button" data-set-mode="fibbage" ${settingDisabledAttr} ${settings.inputMode === "fibbage" ? "disabled" : ""}>Fibbage</button>
+                <p class="setting-helper">The famous Jackbox fibbing game. Host sets truth (before the players start lying). Players submit lies, shows shuffled lies+truth, players vote, host reveals one-by-one or Show All. 500 per fool, 1000 for truth, (configurable).${isCoopMode(settings) ? " Runs in quirk mode with coop: one unit per device, points split evenly across the group." : ""}</p>
               </div>
               <div>
-                <button type="button" data-set-mode="quixort" ${settingDisabledAttr} ${settings.inputMode === "quixort" || isCoopMode(settings) ? "disabled" : ""}>Quixort</button>
-                <p class="setting-helper">Sort-em-up! Enter an ordered list (4-9 items) plus up to 3 trash answers. Every player or team sorts their own shuffled deck one block at a time, inserting each block into a row or trashing it. Scored at the end, pairwise: correctly-ordered pairs score, inverted pairs cost, trash +250 each (+250 all-trash bonus with 2+ trash blocks), wrong trash calls −500 (times multiplier), plus a clean-run bonus. All play, teammates rotate each block.${isCoopMode(settings) ? " Off limits in coopertition mode." : ""}</p>
+                <button type="button" data-set-mode="quixort" ${settingDisabledAttr} ${settings.inputMode === "quixort" ? "disabled" : ""}>Quixort</button>
+                <p class="setting-helper">Sort-em-up! Enter an ordered list (4-9 items) plus up to 3 trash answers. Every player or team sorts their own shuffled deck one block at a time, inserting each block into a row or trashing it. Scored at the end, pairwise: correctly-ordered pairs score, inverted pairs cost, trash +250 each (+250 all-trash bonus with 2+ trash blocks), wrong trash calls −500 (times multiplier), plus a clean-run bonus. All play, teammates rotate each block.${isCoopMode(settings) ? " Runs in quirk mode with coop: one unit per device, points split evenly across the group." : ""}</p>
               </div>
               <div>
-                <p class="setting-helper"><strong>Roadkill</strong> is episode-creator only — two clues on top, a connector word streaming through the middle. It is not selectable here by design; build a Roadkill question in the Episode Creator and load it from the episode runner.${isCoopMode(settings) ? " Coopertition is supported." : ""}</p>
+                <p class="setting-helper"><strong>4-Way</strong> and <strong>Roadkill</strong> are episode-creator only — build a question in the Episode Creator and load it from the episode runner. It is not selectable here by design; Roadkill streams two clues on top and a connector word through the middle.${isCoopMode(settings) ? " 4-Way runs in quirk mode (one unit per device, split points); Roadkill keeps native per-slot coop." : ""}</p>
               </div>
             </div>
             ${settings.inputMode === "bingo" || settings.inputMode === "wendithapn" || settings.inputMode === "disordat" || settings.inputMode === "fibbage" || settings.inputMode === "quixort" || isRoadkillMode()
@@ -14621,7 +14942,7 @@ function renderCoopScores(players, scores, settings, controllerId, producerIds, 
       const teamPill = teamColor ? `<span class="team-pill team-${teamColor}">${teamColor}</span>` : "";
       const subRows = slots
         .map(({ slot, key, name, score, mood, muted, frozen }) => {
-          const hint = !frozen ? getCoopKeyHint(slot, slots.filter((s) => !s.frozen).length || getCoopSlotCount(deviceId)) : "";
+          const hint = !frozen ? getCoopKeyHint(slot, slots.filter((s) => !s.frozen).length || getCoopSlotCount(deviceId), settings.optionCount) : "";
           return `<li class="coop-sub-row${muted ? " is-muted" : ""}${frozen ? " is-frozen" : ""}" data-score-key="${escapeHtml(key)}"><span>${getCoopCharHtml(slot, mood, "", key)}${escapeHtml(name)}${hint ? ` <kbd>${hint}</kbd>` : ""}</span><strong data-score-value>${score}</strong></li>`;
         })
         .join("");
@@ -14722,7 +15043,14 @@ function renderScores(players, scores, extraClass = "") {
           if (members.length === 0) {
             return "";
           }
-          const total = members.reduce((sum, member) => sum + Number(scores[member.id] || 0), 0);
+          let total = members.reduce((sum, member) => sum + Number(scores[member.id] || 0), 0);
+          if (settings.allianceScoringFairnessEnabled) {
+            const fairness = getAllianceFairnessData(players, scores, settings, getControllerId());
+            const adj = fairness.adjustments[teamColor];
+            if (adj && adj.memberCount > 0) {
+              total += adj.adjustment;
+            }
+          }
           return { teamColor, total };
         })
         .filter(Boolean)
@@ -14779,7 +15107,14 @@ function renderAllianceTeammateCard(players, scores) {
         return `<li data-score-key="${escapeHtml(m.id)}"><span class="teammate-line">${badge}<span class="teammate-name">${escapeHtml(getPlayerName(m))}${you}</span></span><strong data-score-value>${value}</strong></li>`;
       })
       .join("");
-    const total = members.reduce((sum, m) => sum + Number(scores[m.id] || 0), 0);
+    let total = members.reduce((sum, m) => sum + Number(scores[m.id] || 0), 0);
+    if (settings.allianceScoringFairnessEnabled) {
+      const fairness = getAllianceFairnessData(players, scores, settings, getControllerId());
+      const adj = fairness.adjustments[myTeamColor];
+      if (adj && adj.memberCount > 0) {
+        total += adj.adjustment;
+      }
+    }
     return `
     <section class="card score-card alliance-teammates" data-alliance-teammates="${escapeHtml(myTeamColor)}">
       <h2>${getSnark("shared.scores.teammatesTitle", "Your alliance")} <span class="team-pill team-${myTeamColor}">${myTeamColor}</span></h2>
@@ -15247,6 +15582,42 @@ function render() {
     return;
   }
 
+  if (isFourwayMode()) {
+    const fwBody = showAdminData ? `
+      ${renderHostSettings(settings, round, timeLeftCs, players, controller?.id || null)}
+      ${renderBroadcastHostCard()}
+      ${renderEpisodeHostCard()}
+      <section class="grid">
+        ${renderScores(players, scores, "score-card-host")}
+      </section>
+      ${renderLog(gameLog, settings)}` : `
+      <section class="grid grid-single">
+        ${renderEpisodePromptBanner()}
+        ${renderBuzzerPanel(settings, round, mePlayer, timeLeftCs)}
+        ${showScoresToPlayers ? renderScores(players, scores) : (renderAllianceTeammateCard(players, scores) || renderHiddenPanel(getSnark("player.scores.scoresTitle", "Scores"), getSnark("player.scores.scoresHidden", "Only the Host can view scores right now.")))}
+      </section>` ;
+    const _html_fourway = `
+      <main class="layout" data-fourway-active="true">
+        <header class="hero">
+          <div>
+            <h1>4-Way</h1>
+            <p class="muted" style="margin-bottom:0.15rem">${getSnark("player.misc.roomCodeLabel", "Room code")}</p>
+            <div class="room-code-badge">${getRoomCode() || "..."}</div>
+          </div>
+          <div class="hero-meta">
+            <span>${getSnark("player.misc.youLabel", `You: ${getPlayerName(mePlayer)}`, { name: getPlayerName(mePlayer) })}</span>
+            <span>${getSnark("player.misc.hostLabel", `Host: ${controller ? getPlayerName(controller) : "-"}`, { name: controller ? getPlayerName(controller) : "-" })}</span>
+          </div>
+        </header>
+        ${fwBody}
+      </main>
+    `;
+    mountView(mount, _html_fourway, "fourway");
+    lastUiSignature = getUiSignature();
+    requestAnimationFrame(()=>{ try{ if(!isAudienceDisplayClient()) applyScoreDeltas(scoreDeltas); }catch{}});
+    return;
+  }
+
   const _html_default = `
     <main class="layout"${round.screw?.active ? ' data-screw-active="true"' : ""}${isBuzzersOpenFlash(settings, round) ? ' data-buzzers-open="true"' : ""} data-round-status="${escapeHtml(round.status || "idle")}">
       <header class="hero">
@@ -15309,6 +15680,10 @@ function bindEvents() {
   if (!coopKeydownBound) {
     document.addEventListener("keydown", handleCoopBuzzKeydown);
     coopKeydownBound = true;
+  }
+  if (!normalBuzzerKeydownBound) {
+    document.addEventListener("keydown", handleNormalBuzzerKeydown);
+    normalBuzzerKeydownBound = true;
   }
   if (!bingoSpaceKeydownBound) {
     document.addEventListener("keydown", handleBingoSpaceKeydown);
@@ -15673,15 +16048,25 @@ function bindEvents() {
     startFourway(mode);
   }));
   delegate("click", "[data-fourway-next]", requireHost(() => nextFourwayQuestion()));
+  delegate("click", "[data-fourway-reveal]", requireHost(() => revealFourwayRound()));
   delegate("click", "[data-fourway-end]", requireHost(() => finalizeFourway()));
+  delegate("click", "[data-fourway-reset]", requireHost(() => resetFourway()));
   delegate("click", "[data-fourway-exit]", requireHost(() => exitFourway()));
+  delegate("change", "[data-fourway-timed-seconds]", requireHost((e, sel) => {
+    setFourwayTimedSeconds(sel.value);
+  }));
   delegate("click", "[data-fourway-submit]", async (e, btn) => {
     if (isControllerPlayer() || isProducer()) return;
-    const checkboxes = document.querySelectorAll("[data-fourway-answer].is-chosen");
-    const selected = Array.from(checkboxes).map(c => Number(c.dataset.option));
-    const payload = { round: getFourway().currentRound, selected };
+    const fw = getFourway();
+    if (!fw.active) return;
+    const round = Number(btn.dataset.round);
+    if (!Number.isInteger(round) || round < 0) return;
+    const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
+    const trackKey = getTeamTrackKey(me()?.id, getSettings(), assignments);
+    const selected = getFourwayLocalSelection(trackKey, round);
+    if (!selected.length) return;
     try {
-      const result = await RPC.call("fourway-answer", payload, RPC.Mode.HOST);
+      const result = await RPC.call("fourway-answer", { round, selected }, RPC.Mode.HOST);
       if (result?.ok === false && result?.reason) setBuzzNotice(result.reason);
       else if (result?.message) setBuzzNotice(result.message);
       scheduleRender(render);
@@ -15689,8 +16074,19 @@ function bindEvents() {
   });
   delegate("click", "[data-fourway-answer]", (e, btn) => {
     if (isControllerPlayer() || isProducer()) return;
+    if (btn.disabled) return;
+    const fw = getFourway();
+    if (!fw.active || fw.phase !== "playing") return;
     const option = Number(btn.dataset.option);
-    btn.classList.toggle("is-chosen");
+    const round = Number(btn.dataset.round);
+    if (!Number.isInteger(option) || !Number.isInteger(round)) return;
+    const assignments = normalizeTeamAssignments(getTeamAssignments(), currentParticipants(), getControllerId());
+    const trackKey = getTeamTrackKey(me()?.id, getSettings(), assignments);
+    const current = getFourwayLocalSelection(trackKey, round);
+    const next = current.includes(option)
+      ? current.filter(o => o !== option)
+      : [...current, option];
+    setFourwayLocalSelection(trackKey, round, next);
     scheduleRender(render);
   });
 
@@ -15841,11 +16237,14 @@ function bindEvents() {
     const sel = episodeDraft.items.find((it) => it && it.id === creatorSelectedId);
     if (!sel) return;
     const isRoadkill = sel.kind === "roadkill";
-    if (sel.kind !== "bingo" && sel.kind !== "wendithapn" && !isRoadkill) return;
+    const isFourway = sel.kind === "fourway";
+    if (sel.kind !== "bingo" && sel.kind !== "wendithapn" && !isRoadkill && !isFourway) return;
     const rounds = Array.isArray(sel.rounds) ? sel.rounds : [];
-    const max = sel.kind === "bingo" ? EP_MAX_BINGO_ROUNDS : isRoadkill ? EP_MAX_ROADKILL_ROUNDS : EP_MAX_WEN_ROUNDS;
+    const max = sel.kind === "bingo" ? EP_MAX_BINGO_ROUNDS : isRoadkill ? EP_MAX_ROADKILL_ROUNDS : isFourway ? EP_MAX_FOURWAY_ROUNDS : EP_MAX_WEN_ROUNDS;
     if (rounds.length >= max) return;
-    const blank = isRoadkill ? { clues: ["", ""], answer: "", decoys: [] } : { prompt: "", answer: "" };
+    const blank = isFourway
+      ? { category: "", rotatingOption: "", correct: [] }
+      : isRoadkill ? { clues: ["", ""], answer: "", decoys: [] } : { prompt: "", answer: "" };
     episodeDraft = epUpdateItem(episodeDraft, sel.id, { rounds: [...rounds, blank] });
     epPersistDraft(episodeDraft);
     refreshCreator();
@@ -15947,10 +16346,31 @@ function bindEvents() {
     harvestIntoDraft();
     refreshCreator();
   });
+  // Plain text fields (title, prompt, option labels, 4-Way options, clues…)
+  // don't carry data-ep-harvest, so save the draft the moment focus leaves
+  // them. Without this, clicking out then using Back / reloading (or any
+  // re-render that doesn't harvest first) silently dropped typed text.
+  // Re-render only once focus has fully left the creator (never steal focus
+  // from a field the user just moved into).
+  delegate("focusout", ".ep-layout input:not([data-ep-harvest]):not([type=file]), .ep-layout textarea:not([data-ep-harvest])", (e) => {
+    if (prejoinMode !== "creator") return;
+    harvestIntoDraft();
+    const next = e.relatedTarget;
+    if (next && next.closest && next.closest(".ep-layout")) return;
+    setTimeout(() => {
+      if (prejoinMode !== "creator") return;
+      const active = document.activeElement;
+      if (active && active.closest && active.closest(".ep-layout") && /^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(active.tagName)) return;
+      refreshCreator();
+    }, 0);
+  });
 
   // Coop marker details (episode creator). In-place toggles, no re-render.
   delegate("click", "[data-ep-coop-problems]", (e, btn) => {
     toggleCoopPanel("ep-coop-problems", btn);
+  });
+  delegate("click", "[data-ep-coop-quirks]", (e, btn) => {
+    toggleCoopPanel("ep-coop-quirks", btn);
   });
   delegate("click", "[data-ep-coop-learn]", (e, btn) => {
     toggleCoopPanel("ep-coop-learn", btn);
@@ -16442,17 +16862,51 @@ function submitRouletteStop() {
 }
 
 // =============================================================================
-// Coopertition keyboard buzzers — Q/B/P select a slot (2P: Q,P. 3P: Q,B,P).
-// In buttons mode the key is a generic "buzz in" for that slot (no option);
-// precise options use the on-screen per-slot buttons. In text mode the key
-// switches the shared answer box tab. Bingo buzzes that slot directly.
+// Normal-mode buzzer keyboard: WASD/arrows for diamond, QWEASD for grid,
+// number keys for list (and as a fallback in every layout / options 7-8).
+// The rendered button is the gate, so screw timers, disabled options and
+// option limits keep working exactly as they do for pointer input.
+// =============================================================================
+function handleNormalBuzzerKeydown(event) {
+  const code = event?.code;
+  if (!code) return;
+  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+  if (isEditingControl()) return;
+  if (isControllerPlayer() || isProducer() || isAudienceDisplayClient()) return;
+  const settings = getSettings();
+  if (settings.inputMode !== "buttons") return;
+  const self = me();
+  if (!self?.id) return;
+  // Multi-slot coop uses the per-slot clusters in handleCoopBuzzKeydown.
+  if (isCoopMode(settings) && getCoopSlotCount(self.id) > 1) return;
+  const option = getNormalOptionForCode(code, normalizeChoiceLayout(settings.choiceLayout), settings.optionCount);
+  if (option === null) return;
+  // Arrow keys would otherwise scroll the page even when buzzers are closed.
+  if (code.startsWith("Arrow")) event.preventDefault();
+  let btn = null;
+  try {
+    const mount = getApp() || app;
+    btn = mount?.querySelector(`[data-buzz="${option}"]`) || mount?.querySelector(`[data-coop-buzz="${option}"]`);
+  } catch {}
+  if (!btn || btn.disabled) return;
+  event.preventDefault();
+  submitResponse({ option });
+}
+
+// =============================================================================
+// Coopertition keyboard buzzers. Q/B/P claim control (2P: Q,P. 3P: Q,B,P);
+// once a slot owns control, that slot's 6-key cluster (or a top-row number key)
+// picks the option. Other slots' keys are gated by the host's control check.
+// Text mode still uses Q/B/P to switch the answer-box tab; Bingo/Roadkill/
+// DisOrDat use them to buzz that slot directly.
 // =============================================================================
 function handleCoopBuzzKeydown(event) {
   const code = event?.code;
-  if (code !== "KeyQ" && code !== "KeyB" && code !== "KeyP") return;
+  if (!code) return;
   // Held keys auto-repeat — one physical press must equal one buzz (the
   // submitResponse spam guard is the backstop, but don't even send repeats).
   if (event.repeat) return;
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
   if (isEditingControl()) return;
   if (isControllerPlayer() || isProducer() || isAudienceDisplayClient()) return;
   if (!isCoopMode()) return;
@@ -16460,6 +16914,31 @@ function handleCoopBuzzKeydown(event) {
   if (!self?.id) return;
   const count = getCoopSlotCount(self.id);
   if (count <= 1) return;
+
+  const settings = getSettings();
+  const round = getRound();
+
+  // Option pick (buttons mode only): the key must belong to the slot that
+  // currently holds this device's control. Checked before Q/B/P so those keys
+  // double as options 1/5/2 for their owners once control is held.
+  if (settings.inputMode === "buttons" && round.status === ROUND_STATUSES.OPEN) {
+    const ctrl = parseCoopScoreKey(round.coopControl);
+    if (ctrl && ctrl.deviceId === self.id) {
+      const option = getCoopOptionForCode(code, ctrl.slot, settings.optionCount) ?? getNumberKeyOption(code);
+      if (option !== null) {
+        let btn = null;
+        try { btn = (getApp() || app)?.querySelector(`[data-coop-buzz="${option}"]`); } catch {}
+        // Swallow disabled/unrendered option keys — falling through to the
+        // buzz-in branch here would just produce a "you have control" toast.
+        if (!btn || btn.disabled) return;
+        event.preventDefault();
+        submitResponse({ option, coopSlot: ctrl.slot });
+        return;
+      }
+    }
+  }
+
+  if (code !== "KeyQ" && code !== "KeyB" && code !== "KeyP") return;
   const slot = getCoopSlotForCode(code, count);
   if (slot === null || slot === undefined) return;
 
@@ -16486,9 +16965,8 @@ function handleCoopBuzzKeydown(event) {
     return;
   }
   if (isFibbageMode()) return;
-  const round = getRound();
   if (round.status === ROUND_STATUSES.ROULETTE) return;
-  if (getSettings().inputMode === "text") {
+  if (settings.inputMode === "text") {
     if (round.status !== ROUND_STATUSES.OPEN) return;
     event.preventDefault();
     coopTextSlot = slot;
@@ -17429,6 +17907,9 @@ try {
   globalThis.__BUZZER_TEST__ = globalThis.__BUZZER_TEST__ || {};
   Object.assign(globalThis.__BUZZER_TEST__, {
     ensureHostInit,
+    isQuirkMode,
+    splitQuirkScore,
+    quirkModeKinds: [...QUIRK_MODE_KINDS],
     migrateDeviceState,
     reconcileDeviceLinks,
     hashDeviceKey,
@@ -17440,6 +17921,15 @@ try {
     retainTicks: HOST_RETAIN_TICKS,
     hostTick,
     renderNow: () => { render(); },
+    // Keyboard mapping seams (pure functions, no DOM/RPC).
+    getDiamondOptionForCode,
+    getGridOptionForCode,
+    getNumberKeyOption,
+    getCoopOptionForCode,
+    getNormalOptionForCode,
+    getCoopSlotForCode,
+    renderNormalKeyLegend,
+    renderCoopKeyLegend,
     getTimeLeftCs,
     normalizeTimeOpen,
     setFibbageLieTime,
@@ -17452,6 +17942,16 @@ try {
     getDisOrDatTimeLeftCs,
     getDisOrDatTimedSeconds,
     isDisOrDatBonusEligible,
+    getDisOrDat,
+    getDisOrDatTracks,
+    getDisOrDatLowestCoopKey,
+    finalizeDisOrDat,
+    getFibbage,
+    getEligibleFibbageTrackKeys,
+    finalizeFibbageScores,
+    getEligibleQuixortTracks,
+    finalizeQuixort,
+    getFourwayTracks,
     getQuixortRunTimeLeftCs,
     getCoopCharMoodForKey,
     getCoopCharHtml,
@@ -17498,7 +17998,18 @@ try {
     renderRoadkillPlayerPanel,
     // Four-Way test seams
     getFourway,
+    renderFibbagePlayerPanel,
+    renderDisOrDatPlayerPanel,
+    renderQuixortPlayerPanel,
     startFourway,
+    setFourwayTimedSeconds,
+    fourwayRoundPoints,
+    fourwayMissedRoundPoints,
+    getFourwayTrackRound,
+    getFourwayLocalSelection,
+    setFourwayLocalSelection,
+    clearFourwayLocalSelection,
+    revealFourwayRound,
     nextFourwayQuestion,
     finalizeFourway,
     resetFourway,
@@ -17507,5 +18018,6 @@ try {
     handleFourwayAnswer,
     renderFourwayPlayerPanel,
     renderFourwayAudienceDisplay,
+    renderFourwayHostPanel,
   });
 } catch {}

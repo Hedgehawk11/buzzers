@@ -49,6 +49,11 @@ export const EPISODE_FOURWAY_DEFAULT_ROUNDS = 7;
 export const EPISODE_FOURWAY_FIXED_OPTIONS = 3; // options 1-3 are fixed
 export const EPISODE_FOURWAY_TOTAL_OPTIONS = 4; // total options shown each round
 export const EPISODE_FOURWAY_OPTION_MAX = 120; // per-option character limit
+// Per-box scoring: every option is judged selected/not-selected against the
+// correct set, so a wrong option left unselected is a correct call too.
+export const EPISODE_FOURWAY_MAX_POINTS = 10000;
+export const EPISODE_FOURWAY_DEFAULT_CORRECT = 500;
+export const EPISODE_FOURWAY_DEFAULT_PENALTY = 500;
 
 // Roadkill (The Ride): N pairs of top clues + a streamed connector per pair.
 // Decoys can be authored per pair and/or in one shared pool; the two merge at
@@ -170,6 +175,8 @@ export function blankItem(kind) {
         ...base,
         fixedOptions: ["", "", ""],
         rounds: Array.from({ length: EPISODE_FOURWAY_DEFAULT_ROUNDS }, () => ({ category: "", rotatingOption: "", correct: [] })),
+        correctPoints: EPISODE_FOURWAY_DEFAULT_CORRECT,
+        penaltyPoints: EPISODE_FOURWAY_DEFAULT_PENALTY,
       };
     default:
       return { ...base, kind: "buttons", optionCount: 4, correctOptions: [] };
@@ -567,6 +574,18 @@ function validateFourway(item, index) {
       }
     });
   }
+  if (item.correctPoints !== undefined) {
+    const n = Number(item.correctPoints);
+    if (!Number.isInteger(n) || n < 1 || n > EPISODE_FOURWAY_MAX_POINTS) {
+      errors.push(err(index, item.id, "correctPoints", `Correct points must be 1–${EPISODE_FOURWAY_MAX_POINTS}.`));
+    }
+  }
+  if (item.penaltyPoints !== undefined) {
+    const n = Number(item.penaltyPoints);
+    if (!Number.isInteger(n) || n < 0 || n > EPISODE_FOURWAY_MAX_POINTS) {
+      errors.push(err(index, item.id, "penaltyPoints", `Wrong-answer penalty must be 0–${EPISODE_FOURWAY_MAX_POINTS}.`));
+    }
+  }
   return errors;
 }
 
@@ -693,7 +712,7 @@ const ITEM_FIELDS = {
   bingo: ["id", "kind", "prompt", "word", "rounds", "overrides"],
   wendithapn: ["id", "kind", "prompt", "rounds", "overrides"],
   roadkill: ["id", "kind", "prompt", "rounds", "decoys", "finale", "correctPoints", "penaltyPoints", "overrides"],
-  fourway: ["id", "kind", "prompt", "fixedOptions", "rounds", "overrides"],
+  fourway: ["id", "kind", "prompt", "fixedOptions", "rounds", "correctPoints", "penaltyPoints", "overrides"],
 };
 
 // Shared validation for episode defaults and per-question overrides.
@@ -850,15 +869,15 @@ export function effectiveItemSettings(ep, item) {
   return eff;
 }
 
-// Coopertition readiness for one question. Returns null when it can run in
-// coop, or { code, ... } describing why it can't. Pure data: the creator UI
-// turns these codes into human-readable text.
+// Coopertition readiness for one question. Returns null when it runs natively
+// in coop, { code: "quirk" } when it runs via one-unit-per-device quirk mode,
+// or a real blocker. Pure data: the creator UI turns these codes into text.
 export function episodeItemCoopIssue(item) {
   if (!isPlainObject(item) || !EPISODE_KINDS.includes(item.kind)) {
     return { code: "invalid" };
   }
   if (EPISODE_COOP_BLOCKED_KINDS.includes(item.kind)) {
-    return { code: "blocked" };
+    return { code: "quirk" };
   }
   if (item.kind === "buttons" && Number(item.optionCount) < EPISODE_COOP_MIN_OPTIONS) {
     return { code: "options", optionCount: Number(item.optionCount) || 0 };
@@ -868,14 +887,19 @@ export function episodeItemCoopIssue(item) {
 
 // Episode-level coop report. The UI uses this for the single creator marker;
 // callers get stable question indexes so "Show problems" can point at rows.
+// Quirk-mode questions are informational, not blockers (ok stays true).
 export function episodeCoopReport(ep) {
   const items = Array.isArray(ep?.items) ? ep.items : [];
   const problems = [];
+  const quirks = [];
   items.forEach((item, index) => {
     const issue = episodeItemCoopIssue(item);
-    if (issue) problems.push({ index, id: item?.id ?? null, kind: item?.kind || "", ...issue });
+    if (!issue) return;
+    const row = { index, id: item?.id ?? null, kind: item?.kind || "", ...issue };
+    if (issue.code === "quirk") quirks.push(row);
+    else problems.push(row);
   });
-  return { ok: problems.length === 0, problems };
+  return { ok: problems.length === 0, problems, quirks };
 }
 
 export function validateEpisode(ep) {

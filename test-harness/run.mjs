@@ -52,6 +52,46 @@ await sleep(50);
 check(`coop ${COOP ? "enabled" : "disabled"} from prejoin`, S().settings?.coopertitionEnabled === COOP, JSON.stringify(S().settings?.coopertitionEnabled));
 check("pause-on-points defaults off", S().settings?.closeBuzzersOnPointsGiven === false, JSON.stringify(S().settings?.closeBuzzersOnPointsGiven));
 
+// --- keyboard option maps (pure helpers, both runs) ---
+{
+  const K = globalThis.__BUZZER_TEST__;
+  const diamond = { KeyW: 4, ArrowUp: 4, KeyA: 3, ArrowLeft: 3, KeyS: 1, ArrowDown: 1, KeyD: 2, ArrowRight: 2 };
+  for (const [code, option] of Object.entries(diamond)) {
+    check(`diamond key ${code} -> ${option}`, K.getDiamondOptionForCode(code) === option, String(K.getDiamondOptionForCode(code)));
+  }
+  const grid = { KeyQ: 1, KeyW: 2, KeyE: 3, KeyA: 4, KeyS: 5, KeyD: 6 };
+  for (const [code, option] of Object.entries(grid)) {
+    check(`grid key ${code} -> ${option}`, K.getGridOptionForCode(code) === option, String(K.getGridOptionForCode(code)));
+  }
+  for (let n = 1; n <= 8; n++) {
+    check(`number key ${n}`, K.getNumberKeyOption(`Digit${n}`) === n, String(K.getNumberKeyOption(`Digit${n}`)));
+  }
+  check("number key 9 unmapped", K.getNumberKeyOption("Digit9") === null, String(K.getNumberKeyOption("Digit9")));
+  const clusters = [
+    ["KeyQ", "KeyW", "KeyE", "KeyA", "KeyS", "KeyD"],
+    ["KeyG", "KeyH", "KeyJ", "KeyV", "KeyB", "KeyN"],
+    ["KeyO", "KeyP", "BracketLeft", "KeyL", "Semicolon", "Quote"],
+  ];
+  clusters.forEach((codes, slot) => codes.forEach((code, i) => {
+    check(`coop P${slot + 1} key ${code} -> ${i + 1}`, K.getCoopOptionForCode(code, slot) === i + 1, String(K.getCoopOptionForCode(code, slot)));
+  }));
+  check("coop clusters disjoint", new Set(clusters.flat()).size === 18, String(new Set(clusters.flat()).size));
+  check("coop out-of-range slot unmapped", K.getCoopOptionForCode("KeyQ", 3) === null, String(K.getCoopOptionForCode("KeyQ", 3)));
+  check("2P buzz keys Q/P", K.getCoopSlotForCode("KeyQ", 2) === 0 && K.getCoopSlotForCode("KeyP", 2) === 1 && K.getCoopSlotForCode("KeyB", 2) === null);
+  check("3P buzz keys Q/B/P", K.getCoopSlotForCode("KeyQ", 3) === 0 && K.getCoopSlotForCode("KeyB", 3) === 1 && K.getCoopSlotForCode("KeyP", 3) === 2);
+  check("normal layout diamond + number fallback", K.getNormalOptionForCode("KeyW", "diamond") === 4 && K.getNormalOptionForCode("Digit2", "diamond") === 2 && K.getNormalOptionForCode("KeyQ", "diamond") === null);
+  check("normal layout grid + number fallback", K.getNormalOptionForCode("KeyQ", "grid") === 1 && K.getNormalOptionForCode("KeyD", "grid") === 6 && K.getNormalOptionForCode("Digit8", "grid") === 8);
+  check("normal layout list", K.getNormalOptionForCode("Digit8", "list") === 8 && K.getNormalOptionForCode("KeyQ", "list") === null);
+  const diamondLegend = K.renderNormalKeyLegend({ choiceLayout: "diamond" });
+  check("diamond legend shows WASD/arrows", diamondLegend.includes("<kbd>W</kbd>/<kbd>↑</kbd> Y") && diamondLegend.includes("<kbd>D</kbd>/<kbd>→</kbd> B"), diamondLegend);
+  const gridLegend = K.renderNormalKeyLegend({ choiceLayout: "grid" });
+  check("grid legend shows QWEASD", gridLegend.includes("<kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd>") && gridLegend.includes("<kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>"), gridLegend);
+  const listLegend = K.renderNormalKeyLegend({ choiceLayout: "list" });
+  check("list legend shows number keys", listLegend.includes("<kbd>1</kbd>–<kbd>8</kbd>"), listLegend);
+  const coopLegend = K.renderCoopKeyLegend("dev1", 3);
+  check("coop legend shows all three clusters", ["<kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd>", "<kbd>G</kbd><kbd>H</kbd><kbd>J</kbd>", "<kbd>O</kbd><kbd>P</kbd><kbd>[</kbd>"].every((s) => coopLegend.includes(s)) && coopLegend.includes("buzz in"), coopLegend);
+}
+
 // --- dedicated producer fixture: drives all producer-action calls below ---
 const prod = pk.makePlayer("prod1", "Producer");
 pk._store.participants.prod1 = prod;
@@ -569,23 +609,18 @@ if (COOP) {
   await pk._store.rpc["producer-action"]({ fn: "closeScrewMode", args: [] }, prod);
 }
 
-// --- fibbage RPCs rejected in coop (fibbage has no coop model) ---
+// --- fibbage/disordat allowed in coop via quirk mode (one unit/device) ---
 if (COOP) {
-  const lieRes = await pk._store.rpc["fibbage-lie"]({ lieText: "x" }, dev1);
-  const voteRes = await pk._store.rpc["fibbage-vote"]({ choiceIdx: 0 }, dev1);
-  check("fibbage lie rejected in coop", lieRes?.ok === false, JSON.stringify(lieRes));
-  check("fibbage vote rejected in coop", voteRes?.ok === false, JSON.stringify(voteRes));
-}
-
-// --- disordat locked in coop: mode entry blocked, RPCs rejected ---
-if (COOP) {
+  check("host mode hints mention quirk", mount.innerHTML.includes("Runs in quirk mode"), "quirk copy missing");
+  await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "fibbage"] }, prod);
+  check("fibbage mode entered in coop (quirk)", S().settings?.inputMode === "fibbage", S().settings?.inputMode);
+  check("host fibbage button enabled in coop", !/data-set-mode="fibbage"[^>]*disabled/.test(mount.innerHTML), "button still disabled");
   await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "disordat"] }, prod);
-  check("disordat mode blocked in coop", S().settings?.inputMode !== "disordat", S().settings?.inputMode);
-  check("host disordat button disabled in coop", /data-set-mode="disordat"[^>]*disabled/.test(mount.innerHTML), "button not disabled");
-  const ddAnsCoop = await pk._store.rpc["disordat-answer"]({ q: 0, answer: "dis" }, dev1);
+  check("disordat mode entered in coop (quirk)", S().settings?.inputMode === "disordat", S().settings?.inputMode);
+  check("host disordat button enabled in coop", !/data-set-mode="disordat"[^>]*disabled/.test(mount.innerHTML), "button still disabled");
   const ddClaimCoop = await pk._store.rpc["disordat-claim"]({ q: 0 }, dev1);
-  check("disordat answer rejected in coop", ddAnsCoop?.ok === false, JSON.stringify(ddAnsCoop));
-  check("disordat claim rejected in coop", ddClaimCoop?.ok === false, JSON.stringify(ddClaimCoop));
+  check("disordat claim is a no-op in quirk", ddClaimCoop?.ok === false && /no claim/i.test(ddClaimCoop?.reason || ""), JSON.stringify(ddClaimCoop));
+  await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "buttons"] }, prod);
 } else {
   await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "disordat"] }, prod);
   check("disordat mode entered off-coop", S().settings?.inputMode === "disordat", S().settings?.inputMode);
@@ -598,6 +633,7 @@ pk._store.participants.dev4 = dev4;
 if (COOP) {
   await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["coopAllowEdit", true] }, prod);
   await pk._store.rpc["coop-roster"]({ group: "GroupD", count: 1, names: [] }, dev4);
+  await pk._store.rpc["producer-action"]({ fn: "openBuzzers", args: [] }, prod);
   await pk._store.rpc.buzz({ option: 1 }, dev4);
   const d4e = S().gameLog.filter((e) => e.type === "buzz").pop();
   await pk._store.rpc["producer-action"]({ fn: "updateScoresForLogEntry", args: [d4e.id, 500] }, prod);
@@ -640,6 +676,9 @@ await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode
 if (COOP) {
   await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["coopertitionEnabled", true] }, prod);
   check("coop re-enabled after disordat", S().settings?.coopertitionEnabled === true, JSON.stringify(S().settings?.coopertitionEnabled));
+  await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "fourway"] }, prod);
+  check("fourway mode entered in coop (quirk)", S().settings?.inputMode === "fourway", S().settings?.inputMode);
+  await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "buttons"] }, prod);
 }
 
 // --- bingo host progress per-slot in coop ---
@@ -912,13 +951,12 @@ if (COOP) {
   check("coop stays off after disordat", S().settings?.coopertitionEnabled === false, JSON.stringify(S().settings?.coopertitionEnabled));
 }
 
-// --- quixort locked in coop: mode entry blocked, RPCs rejected ---
+// --- quixort allowed in coop via quirk mode (one unit/device) ---
 if (COOP) {
   await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "quixort"] }, prod);
-  check("quixort mode blocked in coop", S().settings?.inputMode !== "quixort", S().settings?.inputMode);
-  check("host quixort button disabled in coop", /data-set-mode="quixort"[^>]*disabled/.test(mount.innerHTML), "button not disabled");
-  const qxCoop = await pk._store.rpc["quixort-place"]({ insertIndex: 0 }, dev1);
-  check("quixort place rejected in coop", qxCoop?.ok === false, JSON.stringify(qxCoop));
+  check("quixort mode entered in coop (quirk)", S().settings?.inputMode === "quixort", S().settings?.inputMode);
+  check("host quixort button enabled in coop", !/data-set-mode="quixort"[^>]*disabled/.test(mount.innerHTML), "button still disabled");
+  await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "buttons"] }, prod);
 }
 
 // --- quixort full flow (non-coop): setup validation, all-play sorting,
@@ -1335,6 +1373,8 @@ await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["coopertit
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "buttons"] }, prod);
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["optionCount", 4] }, prod);
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["valueSelectionMethod", "standard"] }, prod);
+// optionCount 6 above forces grid; restore diamond for the default-layout check.
+await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["choiceLayout", "diamond"] }, prod);
 pk._store.self = plain;
 await pk._store.rpc["producer-action"]({ fn: "openBuzzers", args: [] }, prod);
 check(
@@ -1764,6 +1804,9 @@ clickBtn({}, "[data-credits-end]");
 await sleep(50);
 check("credits ended after dismiss", S().credits?.active === false, JSON.stringify(S().credits));
 // --- credits in team-individual mode still groups by team with totals ---
+// Fairness adjustments are on by default and would change the summed totals
+// this check is verifying, so pin them off for the check and restore after.
+await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["allianceScoringFairnessEnabled", false] }, prod);
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["teamModeEnabled", true] }, prod);
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["teamScoringMode", "alliance"] }, prod);
 await pk._store.rpc["producer-action"]({ fn: "setPlayerTeam", args: ["dev1", "red"] }, prod);
@@ -1781,6 +1824,7 @@ await sleep(50);
 clickBtn({}, "[data-credits-end]");
 await sleep(50);
 check("credits ended after team check", S().credits?.active === false, JSON.stringify(S().credits));
+await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["allianceScoringFairnessEnabled", true] }, prod);
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["teamModeEnabled", false] }, prod);
 // --- analytics card: current-round percentages, log badges, audience mirror ---
 pk._store.self = pk._store.participants.host1;
@@ -2062,13 +2106,14 @@ for (const [name, mutate, field] of badCases) {
     check("coop: buttons 4 ready", eps.episodeItemCoopIssue({ kind: "buttons", optionCount: 4 }) === null, JSON.stringify(eps.episodeItemCoopIssue({ kind: "buttons", optionCount: 4 })));
     const thin = eps.episodeItemCoopIssue({ kind: "buttons", optionCount: 2 });
     check("coop: buttons under 4 flagged", thin?.code === "options" && thin.optionCount === 2, JSON.stringify(thin));
-    for (const kind of ["fibbage", "disordat", "quixort"]) {
-      check(`coop: ${kind} blocked`, eps.episodeItemCoopIssue({ kind })?.code === "blocked", JSON.stringify(eps.episodeItemCoopIssue({ kind })));
+    for (const kind of ["fibbage", "disordat", "quixort", "fourway"]) {
+      check(`coop: ${kind} quirk`, eps.episodeItemCoopIssue({ kind })?.code === "quirk", JSON.stringify(eps.episodeItemCoopIssue({ kind })));
     }
     const mixed = eps.episodeCoopReport(validEp());
-    check("coop: mixed episode reports 3", mixed.ok === false && mixed.problems.length === 3 && mixed.problems.map((p) => p.kind).join(",") === "fibbage,disordat,quixort", JSON.stringify(mixed));
+    check("coop: mixed episode has no blockers", mixed.ok === true && mixed.problems.length === 0, JSON.stringify(mixed));
+    check("coop: mixed episode reports quirks", mixed.quirks.length === 3 && mixed.quirks.map((p) => p.kind).join(",") === "fibbage,disordat,quixort", JSON.stringify(mixed.quirks));
     const ready = eps.episodeCoopReport({ ...validEp(), items: validEp().items.filter((it) => ["buttons", "text", "bingo", "wendithapn"].includes(it.kind)) });
-    check("coop: ready episode passes", ready.ok === true && ready.problems.length === 0, JSON.stringify(ready));
+    check("coop: ready episode passes", ready.ok === true && ready.problems.length === 0 && ready.quirks.length === 0, JSON.stringify(ready));
   }
   {
     // Lowercase letters normalize up, then validate.
@@ -2144,19 +2189,39 @@ const epui = await import("../src/episodes/ui.js");
   check("items dirty", eped.isBlankEpisode({ schemaVersion: 1, meta: {}, defaults: {}, items: [{ id: "1" }] }) === false, "items missed");
   const html = epui.renderCreatorScreen({ ep, selectedId: firstId, errors: [], importErrors: [], cloudEnabled: false, esc: (s) => String(s) });
   check("creator renders toolbar", html.includes("data-ep-add") && html.includes("data-ep-export") && html.includes("data-ep-import-btn"), "toolbar missing");
+  check("creator offers 4-Way", html.includes('<option value="fourway">4-Way</option>'), "4-Way missing from add-kind");
   check("creator renders edit form", html.includes('id="ep-prompt"') && html.includes("data-ep-close-edit"), "edit form missing");
+  {
+    const fwItem = {
+      ...eps.blankItem("fourway"),
+      prompt: "Which fit?",
+      fixedOptions: ["Is a mammal", "Lives in water", "Has feathers"],
+      rounds: [{ category: "Mammals", rotatingOption: "Lays eggs", correct: [0, 3] }],
+    };
+    const fwHtml = epui.renderCreatorScreen({ ep: { ...ep, items: [fwItem] }, selectedId: fwItem.id, errors: [], importErrors: [], cloudEnabled: false, esc: (s) => String(s) });
+    check("4-Way creator fixed grid", fwHtml.includes("ep-fw-fixed-grid") && fwHtml.includes("ep-fw-rounds"), "4-Way grids missing");
+    check("4-Way creator labels options", fwHtml.includes(">Is a mammal<") && fwHtml.includes(">Lays eggs<"), "option labels missing from check chips");
+    check("4-Way creator fixed label uses value", fwHtml.includes(">Is a mammal <span class=\"muted\">") && !fwHtml.includes(">Fixed 1 <span class=\"muted\">"), "fixed option label not showing real value");
+    check("4-Way creator keeps checks", fwHtml.includes('id="ep-fw-correct-0-0" value="0" checked') && fwHtml.includes('id="ep-fw-correct-0-3" value="3" checked'), "correct picks not rendered");
+    check("4-Way creator scoring inputs", fwHtml.includes('id="ep-fw-correct"') && fwHtml.includes('id="ep-fw-penalty"'), "scoring inputs missing");
+    const fwScoredHtml = epui.renderCreatorScreen({ ep: { ...ep, items: [{ ...fwItem, correctPoints: 250, penaltyPoints: 75 }] }, selectedId: fwItem.id, errors: [], importErrors: [], cloudEnabled: false, esc: (s) => String(s) });
+    check("4-Way creator shows authored scoring", fwScoredHtml.includes('id="ep-fw-correct" type="number" min="1" max="10000" step="100" value="250"') && fwScoredHtml.includes('id="ep-fw-penalty" type="number" min="0" max="10000" step="100" value="75"'), "authored scoring missing");
+  }
   check("creator cloud disabled", html.includes('data-ep-cloud-save disabled'), "cloud save not disabled");
-  check("creator coop marker warns", html.includes("Won't work in coop"), "coop warning missing");
-  check("creator coop shows problems button", html.includes("data-ep-coop-problems") && html.includes("Show problems"), "problems button missing");
-  check("creator coop problem text", html.includes("Quixort is off limits in coopertition mode"), "problem reason missing");
+  check("creator coop marker notes quirk", html.includes("Works in coop (quirk)"), "quirk marker missing");
+  check("creator coop hides blockers", !html.includes("data-ep-coop-problems"), "blocker panel present");
+  check("creator coop shows quirk button", html.includes("data-ep-coop-quirks") && html.includes("Show quirk mode"), "quirk button missing");
+  check("creator coop quirk text", html.includes("Quixort runs in quirk mode"), "quirk reason missing");
   check("creator coop learn panel", html.includes("data-ep-coop-learn") && html.includes('id="ep-coop-learn" hidden'), "learn panel missing");
+  check("creator coop learn types quirk", html.includes("one unit per device, points split evenly"), "quirk learn copy missing");
   {
     const readyEp = { ...ep, items: ep.items.filter((it) => it.kind !== "quixort") };
     const readyHtml = epui.renderCreatorScreen({ ep: readyEp, selectedId: null, errors: [], importErrors: [], cloudEnabled: false, esc: (s) => String(s) });
-    check("creator coop marker ready", readyHtml.includes("Works in coop") && !readyHtml.includes("data-ep-coop-problems"), "ready marker wrong");
+    check("creator coop marker ready", readyHtml.includes("Works in coop") && !readyHtml.includes("Works in coop (quirk)") && !readyHtml.includes("data-ep-coop-problems") && !readyHtml.includes("data-ep-coop-quirks"), "ready marker wrong");
     const thinEp = { ...ep, items: [{ id: "thin", kind: "buttons", prompt: "Thin?", optionCount: 2, correctOptions: [1] }] };
     const thinHtml = epui.renderCreatorScreen({ ep: thinEp, selectedId: null, errors: [], importErrors: [], cloudEnabled: false, esc: (s) => String(s) });
     check("creator coop flags small MC", thinHtml.includes("needs at least 4 options") && thinHtml.includes("this one has 2"), "small MC reason missing");
+    check("creator coop mixed marker", thinHtml.includes("Won't work in coop") && thinHtml.includes("data-ep-coop-problems"), "mixed marker wrong");
   }
   const htmlErr = epui.renderCreatorScreen({ ep, selectedId: null, errors: [], importErrors: [], cloudEnabled: false, cloudError: "Cloud unreachable at http://x", esc: (s) => String(s) });
   check("creator shows cloud reason", htmlErr.includes("Cloud unreachable") && htmlErr.includes("data-ep-cloud-retry"), "diagnosis missing");
@@ -2213,6 +2278,14 @@ const epui = await import("../src/episodes/ui.js");
     check("disordat edits seven things", [0, 1, 2, 3, 4, 5, 6].every((k) => dodHtml.includes(`id="ep-dod-q-${k}"`) && dodHtml.includes(`id="ep-dod-${k}"`)), "thing rows missing");
     check("disordat shows thing text", dodHtml.includes("Alpha"), "thing text missing");
   }
+  queryMap["#ep-prompt"] = { value: "P" };
+  queryMap["#ep-fw-correct"] = { value: "250" };
+  queryMap["#ep-fw-penalty"] = { value: "75" };
+  const fwHarvested = epui.harvestCreatorFields(null);
+  check("4-Way harvests scoring", fwHarvested.item?.correctPoints === 250 && fwHarvested.item?.penaltyPoints === 75, JSON.stringify(fwHarvested.item));
+  delete queryMap["#ep-prompt"];
+  delete queryMap["#ep-fw-correct"];
+  delete queryMap["#ep-fw-penalty"];
   const harvested = epui.harvestCreatorFields(null);
   check("harvest null-safe", harvested.item === null && harvested.meta.title === undefined, JSON.stringify(harvested));
 }
@@ -2890,8 +2963,23 @@ await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["choiceLay
     check("creator opens from landing", _mount.innerHTML.includes("ep-panel") && _mount.innerHTML.includes("data-ep-add"), "creator panel missing");
     await firePrejoin("[data-ep-add]");
     check("creator add works headless", _mount.innerHTML.includes('id="ep-prompt"'), "edit form missing after add");
+    queryMap["#ep-add-kind"] = { value: "fourway" };
+    await firePrejoin("[data-ep-add]");
+    check("creator adds 4-Way headless", _mount.innerHTML.includes("ep-fw-fixed-grid") && _mount.innerHTML.includes("(7/12)"), "4-Way edit form missing");
+    await firePrejoin("[data-ep-round-add]");
+    check("4-Way add round works", _mount.innerHTML.includes("(8/12)"), "round not added");
+    await firePrejoin("[data-ep-round-del]", { epRoundDel: "7" });
+    check("4-Way remove round works", _mount.innerHTML.includes("(7/12)"), "round not removed");
+    // Plain text fields persist on click-out, before any structural action.
+    queryMap["#ep-title"] = { value: "Blur Title" };
+    const titleInput = { value: "Blur Title", tagName: "INPUT", closest: (s) => (String(s).startsWith(".ep-layout input") ? titleInput : null) };
+    for (const fn of mount._listeners.focusout || []) await fn({ target: titleInput, relatedTarget: null });
+    await sleep(600);
+    check("creator persists text on blur", _mount.innerHTML.includes('value="Blur Title"'), "typed title not saved on click-out");
+    delete queryMap["#ep-title"];
     await firePrejoin("[data-ep-close-edit]");
     check("creator close works headless", !_mount.innerHTML.includes('id="ep-prompt"'), "edit form stuck open");
+    delete queryMap["#ep-add-kind"];
     check("no creator handler errors", handlerErrors.length === 0, handlerErrors.join(" || ").slice(0, 300));
   } finally {
     console.warn = origWarn2;
@@ -3479,11 +3567,57 @@ pk._store.self = pk._store.participants.host1;
   check("fourway starts timed", S().fourway?.active === true && S().fourway?.mode === "timed" && S().fourway?.phase === "playing", JSON.stringify(S().fourway?.mode));
   check("fourway timer set", S().fourway?.timeEndsAt !== null && S().fourway?.timeEndsAt > Date.now(), S().fourway?.timeEndsAt);
 
+  // Timed mode is self-paced: each track answers rounds in order.
+  const dev1p = pk._store.participants.dev1;
+  const dev1Key = dev1p.id;
+  S().fourway = {
+    ...S().fourway,
+    responses: { ...S().fourway.responses, [dev1Key]: {} },
+    pointsEarned: { ...S().fourway.pointsEarned, [dev1Key]: 0 },
+  };
+  const orderMiss = await pk._store.rpc["fourway-answer"]({ round: 1, selected: [1] }, dev1p);
+  check("fourway timed rejects out-of-order round", orderMiss?.ok === false, JSON.stringify(orderMiss));
+  const timedR0 = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [0] }, dev1p);
+  check("fourway timed accepts first round", timedR0?.ok === true && timedR0?.roundPoints === 2000, JSON.stringify(timedR0));
+  check("fourway timed progress advances", T.getFourwayTrackRound(T.getFourway(), dev1Key) === 1, String(T.getFourwayTrackRound(T.getFourway(), dev1Key)));
+  check("fourway timed score accumulates", S().fourway.pointsEarned[dev1Key] === 2000, String(S().fourway.pointsEarned[dev1Key]));
+  {
+    const round = { correct: [0] };
+    check("fourway scores every box", T.fourwayRoundPoints(round, [0]) === 2000, String(T.fourwayRoundPoints(round, [0])));
+    check("fourway scores blank wrongs", T.fourwayRoundPoints(round, [1]) === 0, String(T.fourwayRoundPoints(round, [1])));
+    check("fourway uses authored points", T.fourwayRoundPoints(round, [0], 250, 50) === 1000 && T.fourwayRoundPoints(round, [1], 250, 50) === 400, `${T.fourwayRoundPoints(round, [0], 250, 50)}/${T.fourwayRoundPoints(round, [1], 250, 50)}`);
+    check("fourway missed round uses penalty only", T.fourwayMissedRoundPoints({ correct: [0, 2] }, 100) === -200, String(T.fourwayMissedRoundPoints({ correct: [0, 2] }, 100)));
+  }
+  const timedDup = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [0] }, dev1p);
+  check("fourway timed rejects duplicate round", timedDup?.ok === false, JSON.stringify(timedDup));
+
   // Test host-paced mode
   pk._store.self = pk._store.participants.host1;
   S().fourway = { ...fwSetup };
   T.startFourway("hostPaced");
   check("fourway starts host-paced", S().fourway?.active === true && S().fourway?.mode === "hostPaced", S().fourway?.mode);
+
+  // Host-paced reveal gate: live rounds are answerable, revealed rounds are locked,
+  // and the audience only sees correct options after the reveal.
+  const dev1hp = pk._store.participants.dev1;
+  const dev2hp = pk._store.participants.dev2;
+  const hpKey1 = dev1hp.id;
+  const hpKey2 = dev2hp.id;
+  S().fourway = {
+    ...S().fourway,
+    responses: { ...S().fourway.responses, [hpKey1]: {}, [hpKey2]: {} },
+  };
+  const hpAns = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [0] }, dev1hp);
+  check("fourway host-paced accepts live round", hpAns?.ok === true, JSON.stringify(hpAns));
+  let hpAudHtml = T.renderFourwayAudienceDisplay(S().settings, Object.values(pk._store.participants));
+  check("fourway audience hides answers before reveal", !hpAudHtml.includes("fourway-option-audience correct"), "revealed early");
+  pk._store.self = pk._store.participants.host1;
+  T.revealFourwayRound();
+  check("fourway host reveal sets flag", S().fourway?.roundRevealed === true, String(S().fourway?.roundRevealed));
+  hpAudHtml = T.renderFourwayAudienceDisplay(S().settings, Object.values(pk._store.participants));
+  check("fourway audience reveals correct after reveal", hpAudHtml.includes("fourway-option-audience correct"), "not revealed");
+  const hpLate = await pk._store.rpc["fourway-answer"]({ round: 0, selected: [1] }, dev2hp);
+  check("fourway host-paced rejects answer after reveal", hpLate?.ok === false, JSON.stringify(hpLate));
 
   // Test host-paced next round
   pk._store.self = pk._store.participants.host1;
@@ -3506,6 +3640,23 @@ pk._store.self = pk._store.participants.host1;
   T.resetFourway();
   check("fourway reset", S().fourway?.active === false && S().fourway?.phase === "playing", `${S().fourway?.active}/${S().fourway?.phase}`);
 
+  // Finalize recomputes from responses: an unanswered timed round only loses
+  // the penalty for its correct options, while answered rounds earn per box.
+  pk._store.self = pk._store.participants.host1;
+  S().fourway = {
+    ...fwSetup,
+    active: true,
+    phase: "playing",
+    mode: "timed",
+    currentRound: 0,
+    trackKeys: [dev1Key],
+    responses: { [dev1Key]: { 0: [0] } },
+    pointsEarned: { [dev1Key]: 2000 },
+    timeEndsAt: null,
+  };
+  T.finalizeFourway();
+  check("fourway finalize recomputes unanswered rounds", S().fourway.pointsEarned[dev1Key] === 1000, JSON.stringify(S().fourway.pointsEarned[dev1Key]));
+
   // Test exit - exitFourway calls finalizeFourway (sets phase=results) then changes inputMode
   pk._store.self = pk._store.participants.host1;
   S().fourway = { ...fwSetup, active: true };
@@ -3520,6 +3671,9 @@ pk._store.self = pk._store.participants.host1;
   S().fourway = { ...fwSetup, active: false };
   T.renderNow();
   check("fourway host panel renders (setup)", _mount.innerHTML.includes("fourway-host-panel"), "host panel missing");
+  check("fourway host layout hides player view", !_mount.innerHTML.includes("fourway-player-card") && !_mount.innerHTML.includes("ep-prompt-banner"), "host saw player layout");
+  check("fourway host setup shows timed selector", _mount.innerHTML.includes("data-fourway-timed-seconds"), "timed selector missing");
+  check("fourway host setup shows real fixed options", _mount.innerHTML.includes("Is a mammal"), "fixed option text missing");
 
   // Player panel - needs active game state
   pk._store.self = pk._store.participants.dev1;
@@ -3533,9 +3687,13 @@ pk._store.self = pk._store.participants.host1;
     pointsEarned: {},
     timeEndsAt: Date.now() + 30000,
   };
+  T.setFourwayLocalSelection(dev1Key, 0, [0]);
   T.renderNow();
   const playerHtml = T.renderFourwayPlayerPanel(S().settings, pk._store.participants.dev1);
   check("fourway player panel renders", playerHtml.includes("fourway-player-card") && playerHtml.includes("data-fourway-answer"), "player panel missing");
+  check("fourway player uses option buttons", playerHtml.includes("fourway-option-toggle") && !playerHtml.includes("fourway-option-checkbox"), "option markup stale");
+  check("fourway player keeps local selection", playerHtml.includes("is-chosen"), "selection lost");
+  check("fourway player patches shared timer", playerHtml.includes("data-fourway-time-left"), "timer marker missing");
 
   // Audience display - needs active game state with tracks
   pk._store.self = pk._store.participants.host1;
@@ -3552,6 +3710,157 @@ pk._store.self = pk._store.participants.host1;
   T.renderNow();
   const audHtml = T.renderFourwayAudienceDisplay(S().settings, Object.values(pk._store.participants));
   check("fourway audience display renders", audHtml.includes("fourway-active") && audHtml.includes("audience-standings"), "audience panel missing");
+
+  // Host-paced live host panel exposes the reveal step and withholds correct answers.
+  pk._store.self = pk._store.participants.host1;
+  S().fourway = {
+    ...fwSetup,
+    active: true,
+    phase: "playing",
+    mode: "hostPaced",
+    currentRound: 0,
+    responses: { [dev1Key]: {} },
+    pointsEarned: { [dev1Key]: 0 },
+    timeEndsAt: null,
+    roundRevealed: false,
+  };
+  const hostLiveHtml = T.renderFourwayHostPanel(S().settings, Object.values(pk._store.participants));
+  check("fourway host live shows reveal button", hostLiveHtml.includes("data-fourway-reveal") && !hostLiveHtml.includes("fourway-option-live is-correct"), "reveal UI stale");
+  T.renderNow();
+  check("fourway host live layout hides player view", _mount.innerHTML.includes("fourway-host-panel") && !_mount.innerHTML.includes("fourway-player-card") && !_mount.innerHTML.includes("ep-prompt-banner"), "host saw player layout");
+
+  // Results player view summarizes each round.
+  S().fourway = { ...S().fourway, phase: "results", roundRevealed: true, pointsEarned: { [dev1Key]: -500 } };
+  const playerResultsHtml = T.renderFourwayPlayerPanel(S().settings, pk._store.participants.dev1);
+  check("fourway player results render", playerResultsHtml.includes("fourway-result-list") && playerResultsHtml.includes("fourway-result-round"), "results missing");
+}
+
+// --- quirk mode: blocked kinds run one-unit-per-device with split points ---
+{
+  const T = globalThis.__BUZZER_TEST__;
+  check("quirk kinds match episode blocked kinds", T.quirkModeKinds.join(",") === "fibbage,disordat,quixort,fourway", T.quirkModeKinds.join(","));
+  check("quirk requires coop", T.isQuirkMode({ coopertitionEnabled: false, inputMode: "fibbage" }) === false, "quirk on without coop");
+  check("quirk scoped to blocked kinds", T.isQuirkMode({ coopertitionEnabled: true, inputMode: "roadkill" }) === false && T.isQuirkMode({ coopertitionEnabled: true, inputMode: "bingo" }) === false && T.isQuirkMode({ coopertitionEnabled: true, inputMode: "buttons" }) === false, "native mode treated as quirk");
+  const plainSplit = T.splitQuirkScore("dev1", 501, { coopertitionEnabled: false, inputMode: "buttons" });
+  check("non-quirk split leaves score key untouched", plainSplit.length === 1 && plainSplit[0].key === "dev1" && plainSplit[0].delta === 501, JSON.stringify(plainSplit));
+  if (COOP) {
+    pk._store.self = pk._store.participants.host1;
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "buttons"] }, prod);
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["coopertitionEnabled", true] }, prod);
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["snarkMode", "off"] }, prod);
+    const devQ = pk.makePlayer("devQ", "GroupQ");
+    pk._store.participants.devQ = devQ;
+    const rosterQ = await pk._store.rpc["coop-roster"]({ group: "GroupQ", count: 2, names: ["Q1", "Q2"] }, devQ);
+    check("quirk test device roster 2 slots", rosterQ?.ok === true && S().coopRosters?.devQ?.slots?.length === 2, JSON.stringify(rosterQ));
+    const quirkSettings = { coopertitionEnabled: true, inputMode: "fibbage", teamModeEnabled: false, teamScoringMode: "alliance" };
+    check("quirk on for blocked kind", T.isQuirkMode(quirkSettings) === true, "quirk off");
+    const two = T.splitQuirkScore("devQ", 501, quirkSettings);
+    check("split 2 slots keeps total", two.length === 2 && two[0].key === "coop:devQ:0" && two[1].key === "coop:devQ:1" && two[0].delta + two[1].delta === 501, JSON.stringify(two));
+    check("split 2 slots puts remainder on lowest slot", two[0].delta === 251 && two[1].delta === 250, JSON.stringify(two));
+    const neg = T.splitQuirkScore("devQ", -501, quirkSettings);
+    check("split negative remainder sign-matched", neg[0].delta === -251 && neg[1].delta === -250, JSON.stringify(neg));
+    const zero = T.splitQuirkScore("devQ", 0, quirkSettings);
+    check("split zero creates slot shares", zero.length === 2 && zero.every((s) => s.delta === 0), JSON.stringify(zero));
+    const oneSlot = T.splitQuirkScore("dev2", 500, quirkSettings);
+    check("split 1 slot keeps pid", oneSlot.length === 1 && oneSlot[0].key === "dev2" && oneSlot[0].delta === 500, JSON.stringify(oneSlot));
+
+    // Dis or Dat: one unit per device, claim disabled, awards split.
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "disordat"] }, prod);
+    check("disordat quirk allowed", S().settings?.inputMode === "disordat", S().settings?.inputMode);
+    const ddAnswers = Array(7).fill("dis");
+    const ddResponses = Object.fromEntries(T.getDisOrDatTracks(S().settings).map((k) => [k, [...ddAnswers]]));
+    S().disordat = { ...(S().disordat || {}), active: true, phase: "playing", mode: "allPlayTimed", answers: ddAnswers, responses: ddResponses, timedSeconds: 0, jackBonus: {} };
+    const dq0 = Number(S().scores?.["coop:devQ:0"] || 0);
+    const dq1 = Number(S().scores?.["coop:devQ:1"] || 0);
+    T.finalizeDisOrDat();
+    check("disordat quirk finalizes", S().disordat?.phase === "results", S().disordat?.phase);
+    check("disordat quirk splits 2100", Number(S().scores?.["coop:devQ:0"] || 0) - dq0 === 1050 && Number(S().scores?.["coop:devQ:1"] || 0) - dq1 === 1050, JSON.stringify({ dq0, dq1, now: [S().scores?.["coop:devQ:0"], S().scores?.["coop:devQ:1"]] }));
+    const ddLogs = S().gameLog.filter((e) => e.type === "disordat" && String(e.scoreKey || "").startsWith("coop:devQ:")).slice(-2);
+    check("disordat quirk logs per slot", ddLogs.length === 2 && ddLogs.every((e) => e.awardedDelta === 1050 && e.coopKey === e.scoreKey), JSON.stringify(ddLogs.map((e) => ({ k: e.scoreKey, d: e.awardedDelta }))));
+    const ddClaim = await pk._store.rpc["disordat-claim"]({ q: 0 }, devQ);
+    check("disordat quirk claim no-op", ddClaim?.ok === false && /no claim/i.test(ddClaim?.reason || ""), JSON.stringify(ddClaim));
+
+    // Fibbage: truth + fool points split across the device's slots.
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "fibbage"] }, prod);
+    check("fibbage quirk allowed", S().settings?.inputMode === "fibbage", S().settings?.inputMode);
+    S().fibbage = {
+      ...(S().fibbage || {}),
+      active: true,
+      phase: "voting",
+      truth: "T",
+      multiplier: 1,
+      choices: [
+        { text: "T", isTruth: true, authorKeys: [] },
+        { text: "Qlie", isTruth: false, authorKeys: ["devQ"] },
+      ],
+      votes: { devQ: 0, dev2: 1 },
+      lies: { devQ: "Qlie" },
+      blocked: {},
+      pointsEarned: {},
+      revealed: { all: false, singleIdx: null, revealedIdxs: [] },
+    };
+    const fq0 = Number(S().scores?.["coop:devQ:0"] || 0);
+    const fq1 = Number(S().scores?.["coop:devQ:1"] || 0);
+    T.finalizeFibbageScores();
+    check("fibbage quirk finalizes", S().fibbage?.phase === "results", S().fibbage?.phase);
+    check("fibbage quirk splits 1500", Number(S().scores?.["coop:devQ:0"] || 0) - fq0 === 750 && Number(S().scores?.["coop:devQ:1"] || 0) - fq1 === 750, JSON.stringify({ fq0, fq1, now: [S().scores?.["coop:devQ:0"], S().scores?.["coop:devQ:1"]] }));
+    const fbLogs = S().gameLog.filter((e) => e.type === "fibbage" && String(e.scoreKey || "").startsWith("coop:devQ:")).slice(-2);
+    check("fibbage quirk logs per slot", fbLogs.length === 2 && fbLogs.every((e) => e.awardedDelta === 750), JSON.stringify(fbLogs.map((e) => e.awardedDelta)));
+
+    // Quixort: perfect run split across slots.
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "quixort"] }, prod);
+    check("quixort quirk allowed", S().settings?.inputMode === "quixort", S().settings?.inputMode);
+    S().quixort = {
+      ...(S().quixort || {}),
+      active: true,
+      phase: "playing",
+      items: ["A", "B", "C", "D"],
+      trash: [],
+      multiplier: 1,
+      expectedTracks: ["devQ"],
+      runs: { devQ: { row: [{ t: "item", ref: 0 }, { t: "item", ref: 1 }, { t: "item", ref: 2 }, { t: "item", ref: 3 }], trashed: [], voided: [], finished: true } },
+    };
+    const qq0 = Number(S().scores?.["coop:devQ:0"] || 0);
+    const qq1 = Number(S().scores?.["coop:devQ:1"] || 0);
+    T.finalizeQuixort();
+    check("quixort quirk finalizes", S().quixort?.phase === "results", S().quixort?.phase);
+    check("quixort quirk splits 5502", Number(S().scores?.["coop:devQ:0"] || 0) - qq0 === 2751 && Number(S().scores?.["coop:devQ:1"] || 0) - qq1 === 2751, JSON.stringify({ qq0, qq1, now: [S().scores?.["coop:devQ:0"], S().scores?.["coop:devQ:1"]] }));
+
+    // Four-Way: 2000-point round split across slots.
+    await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["inputMode", "fourway"] }, prod);
+    check("fourway quirk allowed", S().settings?.inputMode === "fourway", S().settings?.inputMode);
+    S().fourway = {
+      ...(S().fourway || {}),
+      active: true,
+      phase: "playing",
+      mode: "timed",
+      rounds: [{ correct: [0] }],
+      currentRound: 0,
+      trackKeys: ["devQ"],
+      responses: { devQ: { 0: [0] } },
+      pointsEarned: {},
+      correctPoints: 500,
+      penaltyPoints: 0,
+      timeEndsAt: null,
+    };
+    const wq0 = Number(S().scores?.["coop:devQ:0"] || 0);
+    const wq1 = Number(S().scores?.["coop:devQ:1"] || 0);
+    T.finalizeFourway();
+    check("fourway quirk finalizes", S().fourway?.phase === "results", S().fourway?.phase);
+    check("fourway quirk splits 2000", Number(S().scores?.["coop:devQ:0"] || 0) - wq0 === 1000 && Number(S().scores?.["coop:devQ:1"] || 0) - wq1 === 1000, JSON.stringify({ wq0, wq1, now: [S().scores?.["coop:devQ:0"], S().scores?.["coop:devQ:1"]] }));
+
+    // Player panels surface the quirk notice for all four kinds.
+    pk._store.self = devQ;
+    const panelMe = pk._store.participants.devQ;
+    const qpFibbage = T.renderFibbagePlayerPanel({ ...S().settings, inputMode: "fibbage" }, panelMe);
+    check("fibbage player panel shows quirk notice", qpFibbage.includes("quirk mode") && qpFibbage.includes("split evenly"), "notice missing");
+    const qpDisdat = T.renderDisOrDatPlayerPanel({ ...S().settings, inputMode: "disordat" }, panelMe);
+    check("disordat player panel shows quirk notice", qpDisdat.includes("quirk mode"), "notice missing");
+    const qpQuixort = T.renderQuixortPlayerPanel({ ...S().settings, inputMode: "quixort" }, panelMe);
+    check("quixort player panel shows quirk notice", qpQuixort.includes("quirk mode"), "notice missing");
+    const qpFourway = T.renderFourwayPlayerPanel({ ...S().settings, inputMode: "fourway" }, panelMe);
+    check("fourway player panel shows quirk notice", qpFourway.includes("quirk mode"), "notice missing");
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
