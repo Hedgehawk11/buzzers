@@ -3909,6 +3909,45 @@ body[data-ui-anims="off"] .coop-avatar-strip {
   .alliance-teammates ul.teammate-faces { gap: 0.35rem; }
   .alliance-teammates ul.teammate-faces .coop-avatar { width: 34px; height: 34px; }
 }
+
+/* Alliance teammate row feedback: a ruling holds green/red for ~1s, then
+   fades back. Rows are re-created on every full render, so the negative
+   --ally-result-delay resumes the flash mid-fade instead of restarting it.
+   The tint is a ::before wash that fades to transparent, so it always lands
+   on the row's real base styles (face and list variants differ). */
+@keyframes allianceResultFade {
+  0%, 71% { opacity: 1; }
+  100% { opacity: 0; }
+}
+body:not([data-ui-anims="off"]) .score-card.alliance-teammates li.is-correct::before,
+body:not([data-ui-anims="off"]) .score-card.alliance-teammates li.is-wrong::before {
+  content: "";
+  position: absolute;
+  inset: -1px; /* cover the row's 1px border too */
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  animation: allianceResultFade 1.4s ease-out var(--ally-result-delay, 0s) 1 forwards;
+}
+body:not([data-ui-anims="off"]) .score-card.alliance-teammates li.is-correct::before {
+  background-color: rgba(29, 185, 84, 0.24);
+  box-shadow: inset 0 0 0 1px rgba(29, 185, 84, 0.62);
+}
+body:not([data-ui-anims="off"]) .score-card.alliance-teammates li.is-wrong::before {
+  background-color: rgba(235, 61, 48, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(235, 61, 48, 0.6);
+}
+/* Keep row content above the tint wash. */
+.score-card.alliance-teammates li.is-correct > *,
+.score-card.alliance-teammates li.is-wrong > * {
+  position: relative;
+  z-index: 1;
+}
+/* Waiting shift reuses the buzzers-open background palette, but each member
+   runs it at a slightly different speed. */
+body:not([data-ui-anims="off"]) .score-card.alliance-teammates li.is-waiting {
+  animation: buzzersOpenFlash var(--ally-shift-duration, 1.75s) linear infinite;
+}
 .coop-mute-row { margin-top: 0.4rem; }
 .coop-text-tabs { display: flex; gap: 0.4rem; margin: 0.5rem 0; flex-wrap: wrap; }
 
@@ -3956,9 +3995,14 @@ body[data-ui-anims="off"] .coop-avatar-strip {
   .room-code-modal,
   .credits-crawl,
   .analytics-bar-fill,
+  .alliance-teammates li.is-waiting,
   .score-card li.is-delta,
   #app[data-transition="in"] .layout .card,
   #app[data-transition="in"] .grid .card { animation: none !important; }
+  /* No fade for reduced motion: suppress the ruling wash entirely rather
+     than freezing it at full opacity. */
+  .alliance-teammates li.is-correct::before,
+  .alliance-teammates li.is-wrong::before { display: none; }
 }
 
 /* Per-player host controls + audience hero. */

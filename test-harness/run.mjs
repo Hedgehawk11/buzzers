@@ -1570,6 +1570,14 @@ const viewAs = (pid, host = false) => {
   pk._store.isHost = host;
   globalThis.__BUZZER_TEST__.renderNow();
 };
+const allyRow = (key) => {
+  const html = _mount.innerHTML;
+  const at = html.indexOf(`data-score-key="${key}"`);
+  if (at < 0) return "";
+  const start = html.lastIndexOf("<li", at);
+  const end = html.indexOf("</li>", at);
+  return start >= 0 && end > at ? html.slice(start, end) : "";
+};
 viewAs("dev1");
 await sleep(50);
 {
@@ -1579,6 +1587,7 @@ await sleep(50);
   check("teammate hides other alliance", !html.includes('data-score-key="dev3"'), "dev3 leaked");
   check("small alliance uses faces", html.includes("coop-avatar"), "no faces on 2-member strip");
   check("small alliance lays out horizontally", html.includes("teammate-faces"), "no horizontal face list");
+  check("idle alliance rows have no waiting shift", !allyRow("dev1").includes("is-waiting") && !allyRow("dev2").includes("is-waiting"), "waiting shift leaked while idle");
   const strip = html.slice(html.indexOf("data-alliance-teammates"));
   check("strip follows join order, not score", strip.indexOf('data-score-key="dev1"') < strip.indexOf('data-score-key="dev2"'), "join order wrong");
   check("strip faces run 1,2,3", strip.indexOf('"/1.png"') !== -1 && strip.indexOf('"/1.png"') < strip.indexOf('"/2.png"'), "face order wrong");
@@ -1611,10 +1620,21 @@ try { delete S().teamAssignments?.newf1; } catch {}
 pk._store.self = pk._store.participants.host1;
 pk._store.isHost = true;
 await pk._store.rpc["producer-action"]({ fn: "openBuzzers", args: [] }, prod);
+viewAs("dev1");
+check("unbuzzed ally gets waiting shift", allyRow("dev1").includes("is-waiting"), "dev1 missing is-waiting");
+check("other unbuzzed ally gets waiting shift", allyRow("dev2").includes("is-waiting"), "dev2 missing is-waiting");
+{
+  const m = allyRow("dev1").match(/--ally-shift-duration:\s*([0-9.]+)s/);
+  const dur = m ? Number(m[1]) : NaN;
+  check("waiting shift speed is 75-100% of background", Number.isFinite(dur) && dur >= 1.3125 && dur <= 1.75, `duration=${m ? m[1] : "missing"}`);
+}
+pk._store.self = pk._store.participants.host1;
+pk._store.isHost = true;
 await pk._store.rpc["producer-action"]({ fn: "setCorrectAnswerValue", args: [""] }, prod);
 await pk._store.rpc.buzz({ option: 2 }, dev2);
 viewAs("dev1");
 check("ally buzz face visible to teammate", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev2", S().round) === "buzz", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev2", S().round));
+check("buzzed ally stops waiting shift", !allyRow("dev2").includes("is-waiting"), "dev2 kept is-waiting");
 const allyEntry = S().gameLog.filter((e) => e.type === "buzz").pop();
 pk._store.self = pk._store.participants.host1;
 pk._store.isHost = true;
@@ -1622,11 +1642,14 @@ await pk._store.rpc["producer-action"]({ fn: "updateScoresForLogEntry", args: [a
 check("ally judged face written to pid mood", S().coopMoods?.dev2 === "correct", JSON.stringify(S().coopMoods?.dev2));
 viewAs("dev1");
 check("ally correct face visible to teammate", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev2", S().round) === "correct", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev2", S().round));
+check("ally correct ruling tints row green", allyRow("dev2").includes("is-correct"), "dev2 not green");
+check("ally correct tint carries resume delay", /--ally-result-delay:\s*-\d+ms/.test(allyRow("dev2")), "no fade delay");
 pk._store.self = pk._store.participants.host1;
 pk._store.isHost = true;
 await sleep(1600);
 viewAs("dev1");
 check("ally correct self-clears", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev2", S().round) === "idle", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev2", S().round));
+check("ally correct tint fades back", !allyRow("dev2").includes("is-correct"), "green persisted");
 // wrong holds, reset rewinds
 pk._store.self = pk._store.participants.host1;
 pk._store.isHost = true;
@@ -1637,10 +1660,15 @@ const allyWrong = S().gameLog.filter((e) => e.type === "buzz").pop();
 await pk._store.rpc["producer-action"]({ fn: "updateScoresForLogEntry", args: [allyWrong.id, -1000] }, prod);
 viewAs("dev2");
 check("ally wrong face holds", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev1", S().round) === "wrong", globalThis.__BUZZER_TEST__.getCoopCharMoodForKey("dev1", S().round));
+check("ally wrong ruling tints row red", allyRow("dev1").includes("is-wrong"), "dev1 not red");
 pk._store.self = pk._store.participants.host1;
 pk._store.isHost = true;
 await pk._store.rpc["producer-action"]({ fn: "resetRound", args: [] }, prod);
 check("reset rewinds ally wrong", S().coopMoods?.dev1 === "rewind", JSON.stringify(S().coopMoods?.dev1));
+viewAs("dev2");
+check("reset clears ally result tint", !allyRow("dev1").includes("is-wrong"), "red survived reset");
+pk._store.self = pk._store.participants.host1;
+pk._store.isHost = true;
 // global-on hides the strip in favor of the full board
 await pk._store.rpc["producer-action"]({ fn: "setHostSetting", args: ["showScoresToPlayers", true] }, prod);
 viewAs("dev1");
