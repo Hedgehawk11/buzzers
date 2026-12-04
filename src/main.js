@@ -14740,6 +14740,70 @@ function renderScores(players, scores, extraClass = "") {
   `;
 }
 
+// Alliance teammate row tints: a ruling flashes the row green/red for ~1s,
+// then fades back. First-seen timestamps are local (each screen gets the full
+// play) and the negative animation-delay resumes a fade interrupted by a
+// re-render instead of restarting it.
+const ALLIANCE_RESULT_TOTAL_MS = 1400;
+let allianceResultSeen = new Map(); // `${entryId}:${updatedAt|ts}` -> firstSeenMs
+
+// Latest resolved buzz ruling for an alliance member. Returns the tint state
+// plus how far into the flash we are, or null when there is nothing to show.
+function getAllianceResultTint(memberId, round) {
+  if (!round || round.status === ROUND_STATUSES.IDLE) return null;
+  let entry = null;
+  try { entry = getCurrentRoundBuzzMap().get(memberId) || null; } catch { return null; }
+  if (!entry || entry.resolved !== true) return null;
+  let state = "";
+  if (entry.result === "correct") state = "correct";
+  else if (entry.result === "incorrect") state = "wrong";
+  else {
+    const delta = Number(entry.awardedDelta);
+    if (Number.isFinite(delta) && delta > 0) state = "correct";
+    else if (Number.isFinite(delta) && delta < 0) state = "wrong";
+  }
+  if (!state) return null;
+  const source = `${entry.id}:${entry.updatedAt || entry.ts || 0}`;
+  let t = 0;
+  try { t = now(); } catch { t = Date.now(); }
+  if (!allianceResultSeen.has(source)) {
+    allianceResultSeen.set(source, t);
+    if (allianceResultSeen.size > 500) {
+      const oldest = [...allianceResultSeen.entries()].sort((a, b) => a[1] - b[1])[0]?.[0];
+      if (oldest) allianceResultSeen.delete(oldest);
+    }
+  }
+  const elapsed = Math.max(0, t - allianceResultSeen.get(source));
+  if (elapsed >= ALLIANCE_RESULT_TOTAL_MS) return null;
+  return { state, elapsed };
+}
+
+// Buzzers-open waiting shift: same gate as the page background flash, minus
+// members who already buzzed in, are buzzer-disabled, or have a pending entry.
+function isAllianceTeammateWaiting(memberId, settings, round) {
+  try {
+    if (!isBuzzersOpenFlash(settings, round)) return false;
+    if (!isPlayerBuzzerEnabled(settings, memberId)) return false;
+    if ((round.buzzedPlayerIds || []).includes(memberId)) return false;
+    return !getCurrentRoundBuzzMap().has(memberId);
+  } catch { return false; }
+}
+
+// Stable per-player duration for the waiting shift, 75%–100% of the page
+// background's 1.75s cycle (1.3125s–1.75s). Hashing the pid keeps each
+// teammate's speed steady across re-renders and score reorders.
+function getAllianceShiftDuration(memberId) {
+  const key = String(memberId || "");
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const min = 1.75 * 0.75;
+  const frac = ((hash >>> 0) % 1000) / 1000;
+  return (min + frac * (1.75 - min)).toFixed(3);
+}
+
 // Alliance teammate strip — player screens only, shown instead of the hidden
 // panel when the global scoreboard is off. Lists just the viewer's own
 // alliance (individual scores + alliance total). Teams of 3 or fewer get the
@@ -14776,7 +14840,15 @@ function renderAllianceTeammateCard(players, scores) {
         }
         if (!badge) badge = getRankBadgeHtml(index + 1);
         const you = m.id === mePlayer.id ? ` <small>(${getSnark("shared.scores.teammatesYou", "you")})</small>` : "";
-        return `<li data-score-key="${escapeHtml(m.id)}"><span class="teammate-line">${badge}<span class="teammate-name">${escapeHtml(getPlayerName(m))}${you}</span></span><strong data-score-value>${value}</strong></li>`;
+        const tint = getAllianceResultTint(m.id, round);
+        const waiting = !tint && isAllianceTeammateWaiting(m.id, settings, round);
+        const rowClass = tint ? ` class="is-${tint.state}"` : waiting ? ' class="is-waiting"' : "";
+        const rowStyle = tint
+          ? ` style="--ally-result-delay: -${Math.round(tint.elapsed)}ms"`
+          : waiting
+            ? ` style="--ally-shift-duration: ${getAllianceShiftDuration(m.id)}s"`
+            : "";
+        return `<li${rowClass} data-score-key="${escapeHtml(m.id)}"${rowStyle}><span class="teammate-line">${badge}<span class="teammate-name">${escapeHtml(getPlayerName(m))}${you}</span></span><strong data-score-value>${value}</strong></li>`;
       })
       .join("");
     const total = members.reduce((sum, m) => sum + Number(scores[m.id] || 0), 0);
