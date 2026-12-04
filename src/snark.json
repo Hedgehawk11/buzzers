@@ -769,6 +769,66 @@
         "en": "Could not send answer.",
         "snark1": "",
         "snark2": ""
+      },
+      "pickAtLeastOne": {
+        "en": "Pick at least one option.",
+        "snark1": "",
+        "snark2": ""
+      },
+      "totalLabel": {
+        "en": "Total",
+        "snark1": "",
+        "snark2": ""
+      },
+      "allRoundsDone": {
+        "en": "All rounds submitted!",
+        "snark1": "All rounds in. Look at you go.",
+        "snark2": "All done. No more rounds to second-guess."
+      },
+      "waitingResults": {
+        "en": "Waiting for the timer or the other players to finish...",
+        "snark1": "",
+        "snark2": ""
+      },
+      "scoreSoFar": {
+        "en": "Score so far",
+        "snark1": "",
+        "snark2": ""
+      },
+      "lastRound": {
+        "en": "Last round",
+        "snark1": "",
+        "snark2": ""
+      },
+      "roundScore": {
+        "en": "Round score",
+        "snark1": "",
+        "snark2": ""
+      },
+      "submittedWaitingReveal": {
+        "en": "Submitted! Waiting for the host to reveal the round...",
+        "snark1": "Submitted! Now wait for the big reveal.",
+        "snark2": "Submitted. The host holds your fate now."
+      },
+      "didNotAnswer": {
+        "en": "You didn't answer this round.",
+        "snark1": "",
+        "snark2": ""
+      },
+      "roundScored": {
+        "en": "Round submitted: {points} pts",
+        "snark1": "",
+        "snark2": ""
+      },
+      "answerCurrentFirst": {
+        "en": "Answer the current round first.",
+        "snark1": "",
+        "snark2": ""
+      },
+      "roundRevealed": {
+        "en": "This round is already revealed.",
+        "snark1": "",
+        "snark2": ""
       }
     },
     "quixort": {
@@ -1601,6 +1661,26 @@
         "en": "No timer",
         "snark1": "",
         "snark2": ""
+      },
+      "racePill": {
+        "en": "Race",
+        "snark1": "",
+        "snark2": ""
+      },
+      "raceTitle": {
+        "en": "All players answering at their own pace",
+        "snark1": "",
+        "snark2": ""
+      },
+      "raceHint": {
+        "en": "Each player advances to the next round when they submit. The shared timer ends the game.",
+        "snark1": "",
+        "snark2": ""
+      },
+      "revealed": {
+        "en": "Answers revealed",
+        "snark1": "",
+        "snark2": ""
       }
     },
     "quixort": {
@@ -1726,6 +1806,13 @@
     }
   },
   "shared": {
+    "quirk": {
+      "notice": {
+        "en": "This question type does not have per-slot support, you are using quirk mode. Points are split evenly across your group.",
+        "snark1": "This question type does not have per-slot support, you are using quirk mode. Points get carved up across your group.",
+        "snark2": "This one doesn't do per-slot play — you're in quirk mode. Everyone splits the points."
+      }
+    },
     "analytics": {
       "badgeRoadkill": {
         "en": "Roadkill",
@@ -2009,6 +2096,133 @@
       },
       "blurb": {
         "en": "Export this game's scores + buzz log, or save to the cloud for 14 days.",
+        "snark1": "",
+        "snark2": ""
+      }
+    },
+    "fourway": {
+      "correctLabel": {
+        "en": "Correct",
+        "snark1": "",
+        "snark2": ""
+      },
+      "fixedOptionsTitle": {
+        "en": "Fixed options",
+        "snark1": "",
+        "snark2": ""
+      },
+      "roundsTitle": {
+        "en": "Rounds",
+        "snark1": "",
+        "snark2": ""
+      },
+      "timedSecondsLabel": {
+        "en": "Timed mode length",
+        "snark1": "",
+        "snark2": ""
+      },
+      "noTimerOption": {
+        "en": "No timer",
+        "snark1": "",
+        "snark2": ""
+      },
+      "startTimed": {
+        "en": "Start Timed",
+        "snark1": "",
+        "snark2": ""
+      },
+      "startHostPaced": {
+        "en": "Start Host-Paced",
+        "snark1": "",
+        "snark2": ""
+      },
+      "resultsTitle": {
+        "en": "Results",
+        "snark1": "",
+        "snark2": ""
+      },
+      "resultsSummary": {
+        "en": "Rounds complete: {total}",
+        "snark1": "",
+        "snark2": ""
+      },
+      "resetButton": {
+        "en": "Reset 4-Way",
+        "snark1": "",
+        "snark2": ""
+      },
+      "timeLeftLabel": {
+        "en": "Time left",
+        "snark1": "",
+        "snark2": ""
+      },
+      "noTimerLabel": {
+        "en": "No timer",
+        "snark1": "",
+        "snark2": ""
+      },
+      "timedTitle": {
+        "en": "Timed",
+        "snark1": "",
+        "snark2": ""
+      },
+      "timedHint": {
+        "en": "Players answer all rounds at their own pace. The shared timer ends the game.",
+        "snark1": "",
+        "snark2": ""
+      },
+      "finishedCount": {
+        "en": "{done} of {total} finished all rounds",
+        "snark1": "",
+        "snark2": ""
+      },
+      "endNow": {
+        "en": "End 4-Way now",
+        "snark1": "",
+        "snark2": ""
+      },
+      "hostPacedTitle": {
+        "en": "Host-Paced",
+        "snark1": "",
+        "snark2": ""
+      },
+      "roundProgress": {
+        "en": "Round {current} of {total}: {category}",
+        "snark1": "",
+        "snark2": ""
+      },
+      "revealed": {
+        "en": "Answers revealed",
+        "snark1": "",
+        "snark2": ""
+      },
+      "waitingSubmit": {
+        "en": "Waiting for players to submit, then reveal.",
+        "snark1": "",
+        "snark2": ""
+      },
+      "answered": {
+        "en": "Answered",
+        "snark1": "",
+        "snark2": ""
+      },
+      "waiting": {
+        "en": "Waiting",
+        "snark1": "",
+        "snark2": ""
+      },
+      "nextRound": {
+        "en": "Next Round",
+        "snark1": "",
+        "snark2": ""
+      },
+      "showResults": {
+        "en": "Show Results",
+        "snark1": "",
+        "snark2": ""
+      },
+      "revealButton": {
+        "en": "Reveal Answers",
         "snark1": "",
         "snark2": ""
       }

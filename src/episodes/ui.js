@@ -28,7 +28,10 @@ import {
   EPISODE_WEN_MAX_ROUNDS,
   EPISODE_FOURWAY_MAX_ROUNDS,
   EPISODE_FOURWAY_DEFAULT_ROUNDS,
+  EPISODE_FOURWAY_DEFAULT_CORRECT,
+  EPISODE_FOURWAY_DEFAULT_PENALTY,
   EPISODE_FOURWAY_FIXED_OPTIONS,
+  EPISODE_FOURWAY_MAX_POINTS,
   EPISODE_FOURWAY_TOTAL_OPTIONS,
   EPISODE_FOURWAY_OPTION_MAX,
   episodeCoopReport,
@@ -96,7 +99,9 @@ function itemSummary(item) {
     case "fourway": {
       const fixed = Array.isArray(item.fixedOptions) ? item.fixedOptions.filter(Boolean).length : 0;
       const rounds = Array.isArray(item.rounds) ? item.rounds.filter(r => r?.category?.trim()).length : 0;
-      return `${fixed}/3 fixed options • ${rounds} round${rounds === 1 ? "" : "s"}`;
+      const correct = Number(item.correctPoints ?? EPISODE_FOURWAY_DEFAULT_CORRECT);
+      const penalty = Number(item.penaltyPoints ?? EPISODE_FOURWAY_DEFAULT_PENALTY);
+      return `${fixed}/3 fixed options • ${rounds} round${rounds === 1 ? "" : "s"} • +${correct} / −${penalty}`;
     }
     default:
       return "";
@@ -279,40 +284,52 @@ function renderFourwayFields(item, esc) {
   const rounds = Array.isArray(item.rounds) && item.rounds.length
     ? item.rounds
     : Array.from({ length: EPISODE_FOURWAY_DEFAULT_ROUNDS }, () => ({ category: "", rotatingOption: "", correct: [] }));
+  const correct = Number(item.correctPoints ?? EPISODE_FOURWAY_DEFAULT_CORRECT);
+  const penalty = Number(item.penaltyPoints ?? EPISODE_FOURWAY_DEFAULT_PENALTY);
+  const fixedLabel = (k) => String(fixedOptions[k] ?? "").trim() || `Fixed ${k + 1}`;
   const fixedInputs = Array.from({ length: EPISODE_FOURWAY_FIXED_OPTIONS }, (_, k) => `
-    <label>Fixed Option ${k + 1} <span class="muted">(shown every round)</span>
-      <input id="ep-fw-fixed-${k}" type="text" maxlength="${EPISODE_FOURWAY_OPTION_MAX}" value="${esc(fixedOptions[k] || "")}" placeholder="Required" />
+    <label>${esc(fixedLabel(k))} <span class="muted">shown every round</span>
+      <input id="ep-fw-fixed-${k}" type="text" maxlength="${EPISODE_FOURWAY_OPTION_MAX}" value="${esc(fixedOptions[k] || "")}" placeholder="e.g. Is a mammal" />
     </label>`).join("");
   const roundRows = rounds.map((round, i) => {
     const r = round && typeof round === "object" ? round : {};
     const correct = Array.isArray(r.correct) ? r.correct : [];
+    const rotating = String(r.rotatingOption ?? "").trim();
     const correctChecks = Array.from({ length: EPISODE_FOURWAY_TOTAL_OPTIONS }, (_, k) => {
       const isFixed = k < EPISODE_FOURWAY_FIXED_OPTIONS;
-      const label = isFixed ? (fixedOptions[k] || `Option ${k + 1}`) : "Option 4 (rotating)";
-      return `<label class="ep-check" title="${esc(label)}">
+      const name = isFixed ? String(fixedOptions[k] ?? "").trim() || `Fixed ${k + 1}` : rotating || "Rotating option";
+      return `<label class="ep-fw-check" title="${esc(`Option ${k + 1}: ${name}`)}">
         <input type="checkbox" data-ep-harvest id="ep-fw-correct-${i}-${k}" value="${k}" ${correct.includes(k) ? "checked" : ""} />
-        <span>${isFixed ? `${k + 1}` : "4★"}</span>
+        <span class="ep-fw-key">${k + 1}</span><span class="ep-fw-opt">${esc(name)}</span>
       </label>`;
     }).join("");
     return `<div class="ep-round-row ep-fw-row">
       <span class="ep-rk-num">${i + 1}</span>
-      <input id="ep-fw-cat-${i}" type="text" maxlength="300" value="${esc(r.category || "")}" placeholder="Category" aria-label="Round ${i + 1} category" />
+      <input id="ep-fw-cat-${i}" type="text" maxlength="300" value="${esc(r.category || "")}" placeholder="Category, e.g. Things that are mammals" aria-label="Round ${i + 1} category" />
       <input id="ep-fw-rot-${i}" type="text" maxlength="${EPISODE_FOURWAY_OPTION_MAX}" value="${esc(r.rotatingOption || "")}" placeholder="Rotating option" aria-label="Round ${i + 1} rotating option" />
-      <div class="ep-fw-corrects">${correctChecks}</div>
+      <div class="ep-fw-corrects" role="group" aria-label="Correct options for round ${i + 1}">${correctChecks}</div>
       <button type="button" data-ep-round-del="${i}" ${rounds.length <= 1 ? "disabled" : ""} aria-label="Remove round ${i + 1}">×</button>
     </div>`;
   }).join("");
   return `
-    <p class="muted">Each round: a category + 4 options (3 fixed below, 1 rotating per round). Check which options apply to the category.</p>
-    <fieldset class="ep-fieldset"><legend>Fixed Options (${EPISODE_FOURWAY_FIXED_OPTIONS}) — shown in every round</legend>
-      <div class="ep-grid2">${fixedInputs}</div>
+    <p class="muted">Each round asks which of four options fit a category: the ${EPISODE_FOURWAY_FIXED_OPTIONS} fixed below plus one rotating option. Every option scores +${correct} when it's on the right side (correct picks selected, wrong picks left blank) and −${penalty} when it isn't.</p>
+    <fieldset class="ep-fieldset"><legend>Fixed options <span class="muted">(${EPISODE_FOURWAY_FIXED_OPTIONS}, shown every round)</span></legend>
+      <div class="ep-fw-fixed-grid">${fixedInputs}</div>
     </fieldset>
-    <fieldset class="ep-fieldset"><legend>Rounds (${rounds.length}/${EPISODE_FOURWAY_MAX_ROUNDS})</legend>
-      <div class="ep-rounds">${roundRows}</div>
+    <fieldset class="ep-fieldset"><legend>Rounds <span class="muted">(${rounds.length}/${EPISODE_FOURWAY_MAX_ROUNDS})</span></legend>
+      <div class="ep-rounds ep-fw-rounds">${roundRows}</div>
       <div class="ep-toolbar">
         <button type="button" data-ep-round-add ${rounds.length >= EPISODE_FOURWAY_MAX_ROUNDS ? "disabled" : ""}>Add round</button>
       </div>
-    </fieldset>`;
+    </fieldset>
+    <div class="ep-grid2">
+      <label>Correct pick points
+        <input id="ep-fw-correct" type="number" min="1" max="${EPISODE_FOURWAY_MAX_POINTS}" step="100" value="${correct}" />
+      </label>
+      <label>Wrong pick penalty <span class="muted">(0 = no penalty)</span>
+        <input id="ep-fw-penalty" type="number" min="0" max="${EPISODE_FOURWAY_MAX_POINTS}" step="100" value="${penalty}" />
+      </label>
+    </div>`;
 }
 
 function renderQuixortFields(item, esc) {
@@ -539,8 +556,8 @@ function renderCloudPanel(cloud, esc) {
 
 function coopProblemText(problem) {
   switch (problem.code) {
-    case "blocked":
-      return `${kindLabel(problem.kind)} is off limits in coopertition mode.`;
+    case "quirk":
+      return `${kindLabel(problem.kind)} runs in quirk mode (one unit per device, points split evenly across the group).`;
     case "options":
       return `${kindLabel(problem.kind)} needs at least ${EPISODE_COOP_MIN_OPTIONS} options in coopertition mode (this one has ${problem.optionCount}).`;
     default:
@@ -554,15 +571,23 @@ function coopProblemText(problem) {
 function renderCoopPanel(ep, esc) {
   const report = episodeCoopReport(ep);
   const total = Array.isArray(ep.items) ? ep.items.length : 0;
-  const count = report.problems.length;
+  const problems = report.problems;
+  const quirks = report.quirks || [];
+  const count = problems.length;
+  const quirkCount = quirks.length;
   const state = !total ? "empty" : count ? "warn" : "ok";
-  const status = state === "ok" ? "Works in coop" : state === "warn" ? "Won't work in coop" : "Coop check";
+  const status = state === "ok"
+    ? (quirkCount ? "Works in coop (quirk)" : "Works in coop")
+    : state === "warn" ? "Won't work in coop" : "Coop check";
   const summary = state === "ok"
-    ? "Every question in this episode can run in coopertition mode."
+    ? (quirkCount
+      ? `Every question can run in coop. ${quirkCount} use quirk mode (one unit per device, points split evenly).`
+      : "Every question in this episode can run natively in coopertition mode.")
     : state === "warn"
-      ? `${count} of ${total} question${total === 1 ? "" : "s"} won't work as written in coopertition mode.`
+      ? `${count} of ${total} question${total === 1 ? "" : "s"} won't work as written in coopertition mode.${quirkCount ? ` ${quirkCount} more run in quirk mode.` : ""}`
       : "Add questions to check whether the episode works in coopertition mode.";
-  const problems = report.problems.map((p) => `<li><strong>Q${p.index + 1}</strong> — ${esc(coopProblemText(p))}</li>`).join("");
+  const problemsHtml = problems.map((p) => `<li><strong>Q${p.index + 1}</strong> — ${esc(coopProblemText(p))}</li>`).join("");
+  const quirksHtml = quirks.map((p) => `<li><strong>Q${p.index + 1}</strong> — ${esc(coopProblemText(p))}</li>`).join("");
   return `
     <section class="card ep-sub ep-coop" data-ep-coop>
       <div class="ep-coop-head">
@@ -572,23 +597,28 @@ function renderCoopPanel(ep, esc) {
         </div>
         <div class="ep-toolbar ep-coop-actions">
           ${count ? `<button type="button" data-ep-coop-problems aria-expanded="false" aria-controls="ep-coop-problems">Show problems</button>` : ""}
+          ${quirkCount ? `<button type="button" data-ep-coop-quirks aria-expanded="false" aria-controls="ep-coop-quirks">Show quirk mode</button>` : ""}
           <button type="button" data-ep-coop-learn aria-expanded="false" aria-controls="ep-coop-learn">Learn more</button>
         </div>
       </div>
       ${count ? `<div class="ep-coop-panel" id="ep-coop-problems" hidden>
         <h3>Coop problems</h3>
-        <ul>${problems}</ul>
+        <ul>${problemsHtml}</ul>
+      </div>` : ""}
+      ${quirkCount ? `<div class="ep-coop-panel" id="ep-coop-quirks" hidden>
+        <h3>Quirk mode questions</h3>
+        <p class="muted">These run with one unit per device. Earned points are split evenly across the device's sub-players.</p>
+        <ul>${quirksHtml}</ul>
       </div>` : ""}
       <div class="ep-coop-panel" id="ep-coop-learn" hidden>
         <h3>How coopertition mode works</h3>
         <p>Up to 3 players share one device using the Q/B/P keys. Each player keeps their own score, and the host can show combined group totals.</p>
         <ul>
           <li>Multiple choice questions need at least ${EPISODE_COOP_MIN_OPTIONS} options; coop widens smaller ones automatically.</li>
-          <li>Fibbage, Dis or Dat, Quixort, and 4-Way are off limits while coop is on.</li>
+          <li>Buttons, Text answer, Bingo, Wen Dit Happn, and Roadkill keep their native per-slot coop play.</li>
+          <li>Fibbage, Dis or Dat, Quixort, and 4-Way run in quirk mode: one unit per device, points split evenly across the group.</li>
           <li>JACK scoring, screws, re-buzz, and shared-team scoring are disabled.</li>
-          <li>Buttons, Text answer, Bingo, Wen Dit Happn, and Roadkill all work in coop.</li>
         </ul>
-        <p class="muted">To run a blocked question, turn coopertition off from buzzer mode first.</p>
       </div>
     </section>`;
 }
@@ -683,7 +713,7 @@ export function renderCreatorScreen({ ep, selectedId, errors, importErrors, clou
         ${renderItemRows(ep, errors, esc)}
         <div class="ep-add">
           <select id="ep-add-kind" aria-label="Question type">
-            ${EPISODE_KINDS.filter((k) => k !== "fourway").map((k) => `<option value="${k}">${esc(kindLabel(k))}</option>`).join("")}
+            ${EPISODE_KINDS.map((k) => `<option value="${k}">${esc(kindLabel(k))}</option>`).join("")}
           </select>
           <button type="button" data-ep-add>Add question</button>
         </div>
@@ -848,6 +878,14 @@ export function harvestCreatorFields(root) {
       });
     }
     if (fwRounds.length) patch.rounds = fwRounds;
+    if (q("#ep-fw-correct")) {
+      const v = numOrRaw("#ep-fw-correct");
+      if (v !== null) patch.correctPoints = v;
+    }
+    if (q("#ep-fw-penalty")) {
+      const v = numOrRaw("#ep-fw-penalty");
+      if (v !== null) patch.penaltyPoints = v;
+    }
     const qxItems = [];
     let hasQx = false;
     for (let k = 0; k < 9; k++) {
