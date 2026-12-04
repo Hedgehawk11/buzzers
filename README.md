@@ -115,7 +115,7 @@ Because jackbox doesn't have a large player count, easily moddable version of JA
 ### How can I ask for stuff?
 Just create an issue
 
-## How do I write a question
+### How do I write a question?
 It's your choice, just know AI cannot do YDKJ questions... at all\
 (See the YDKJ: The Re-Ride floor "The Worst")
 
