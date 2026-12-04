@@ -115,12 +115,12 @@ Because jackbox doesn't have a large player count, easily moddable version of JA
 ### How can I ask for stuff?
 Just create an issue
 
-## How make work?
-Just run the thing as you would a node app, as thats what it is or just use the instance [Here](https://buzzers.hedgehawk11.com/)
-
 ## How do I write a question
 It's your choice, just know AI cannot do YDKJ questions... at all\
 (See the YDKJ: The Re-Ride floor "The Worst")
+
+## How make work?
+Just run the thing as you would a node app, as thats what it is or just use the instance [Here](https://buzzers.hedgehawk11.com/)
 
 USE NODE 20+
 
